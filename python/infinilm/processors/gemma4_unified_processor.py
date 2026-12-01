@@ -495,7 +495,9 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
             tokens_to_compute = req_tokens[num_cached:]
             seq_len = len(req_tokens)
             compute_len = len(tokens_to_compute)
-            input_ids = infinicore.from_list([tokens_to_compute], dtype=infinicore.int64)
+            input_ids = infinicore.from_list(
+                [tokens_to_compute], dtype=infinicore.int64
+            )
             position_ids = infinicore.from_list(
                 [list(range(num_cached, num_cached + compute_len))],
                 dtype=infinicore.int64,
@@ -528,7 +530,9 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
         return {
             "input_ids": input_ids,
             "position_ids": position_ids,
-            "past_kv_lengths": infinicore.from_list([num_cached], dtype=infinicore.int32),
+            "past_kv_lengths": infinicore.from_list(
+                [num_cached], dtype=infinicore.int32
+            ),
             "total_kv_lengths": infinicore.from_list([seq_len], dtype=infinicore.int32),
             "input_offsets": infinicore.from_list(
                 [0, compute_len], dtype=infinicore.int32

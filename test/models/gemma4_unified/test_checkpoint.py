@@ -25,8 +25,12 @@ class TestGemma4UnifiedCheckpoint(unittest.TestCase):
 
         # 0-D layer_scalar is normalized to [1], and redundant tied lm_head is skipped.
         sd = {
-            "model.language_model.layers.0.layer_scalar": np.array(1.0, dtype=np.float32),
-            "model.language_model.embed_tokens.weight": np.zeros((256, 64), dtype=np.float32),
+            "model.language_model.layers.0.layer_scalar": np.array(
+                1.0, dtype=np.float32
+            ),
+            "model.language_model.embed_tokens.weight": np.zeros(
+                (256, 64), dtype=np.float32
+            ),
             "lm_head.weight": np.zeros((256, 64), dtype=np.float32),
         }
         remapped = _remap_gemma4_unified(sd, cfg)
@@ -73,12 +77,16 @@ class TestGemma4UnifiedCheckpoint(unittest.TestCase):
                     str(model_dir),
                     device=infinicore.device(device_type, 0),
                     distributed_config=DistConfig(1),
-                    cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=32),
+                    cache_config=StaticKVCacheConfig(
+                        max_batch_size=1, max_cache_len=32
+                    ),
                     attention_backend="default",
                 )
                 self.assertEqual(set(engine.state_dict_keyname()), expected_keys)
                 self.assertNotIn("lm_head.weight", engine.state_dict_keyname())
-                load_model_state_dict_by_file(engine, str(model_dir), dtype=engine.dtype)
+                load_model_state_dict_by_file(
+                    engine, str(model_dir), dtype=engine.dtype
+                )
 
     @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
     def test_missing_and_unexpected_keys_raise_explicitly(self):
@@ -107,7 +115,9 @@ class TestGemma4UnifiedCheckpoint(unittest.TestCase):
                 attention_backend="default",
             )
             with self.assertRaises(Exception):
-                load_model_state_dict_by_file(engine, str(model_dir), dtype=engine.dtype)
+                load_model_state_dict_by_file(
+                    engine, str(model_dir), dtype=engine.dtype
+                )
 
         # 2. Unexpected key must fail finalization.
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -116,7 +126,9 @@ class TestGemma4UnifiedCheckpoint(unittest.TestCase):
                 model_dir,
                 cfg,
                 extra_tensors={
-                    "model.language_model.bogus.weight": np.zeros((4,), dtype=np.float32)
+                    "model.language_model.bogus.weight": np.zeros(
+                        (4,), dtype=np.float32
+                    )
                 },
             )
             engine = InferEngine(
@@ -127,7 +139,9 @@ class TestGemma4UnifiedCheckpoint(unittest.TestCase):
                 attention_backend="default",
             )
             with self.assertRaises(Exception):
-                load_model_state_dict_by_file(engine, str(model_dir), dtype=engine.dtype)
+                load_model_state_dict_by_file(
+                    engine, str(model_dir), dtype=engine.dtype
+                )
 
 
 if __name__ == "__main__":

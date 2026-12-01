@@ -273,9 +273,10 @@ def expected_weight_shapes(config: dict) -> Dict[str, Tuple[int, ...]]:
         shapes["model.embed_vision.pos_embedding"] = (vc["mm_posemb_size"], 2, mm_dim)
         shapes["model.embed_vision.pos_norm.weight"] = (mm_dim,)
         shapes["model.embed_vision.pos_norm.bias"] = (mm_dim,)
-        shapes[
-            "model.embed_vision.multimodal_embedder.embedding_projection.weight"
-        ] = (hidden, vc["output_proj_dims"])
+        shapes["model.embed_vision.multimodal_embedder.embedding_projection.weight"] = (
+            hidden,
+            vc["output_proj_dims"],
+        )
 
     ac = config.get("audio_config")
     if ac:
@@ -393,7 +394,13 @@ def assert_device_trace_no_cpu_fallback(
     trace_text: str,
     *,
     expected_device: str = "metax",
-    required_ops: Sequence[str] = ("Embedding", "RmsNorm", "Gemm", "RotaryEmbedding", "Softmax"),
+    required_ops: Sequence[str] = (
+        "Embedding",
+        "RmsNorm",
+        "Gemm",
+        "RotaryEmbedding",
+        "Softmax",
+    ),
 ) -> None:
     """Validate INFINI_OPS_TRACE_CALLS=1 output has expected device calls and zero CPU fallback."""
     lines = [line.strip() for line in trace_text.splitlines() if line.strip()]
@@ -404,7 +411,9 @@ def assert_device_trace_no_cpu_fallback(
     )
     for line in lines:
         if cpu_compute_pat.search(line):
-            raise AssertionError(f"Forbidden operator-level CPU fallback detected: {line}")
+            raise AssertionError(
+                f"Forbidden operator-level CPU fallback detected: {line}"
+            )
 
     for op_name in required_ops:
         matched = any(

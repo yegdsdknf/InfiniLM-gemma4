@@ -101,14 +101,13 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
         "Set GEMMA4_UNIFIED_MODEL_PATH to run real 12B HF greedy alignment & trace check",
     )
     def test_real_12b_text_greedy_alignment_and_device_residency(self):
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
         import infinilm._core as infinicore
+        import torch
         from infinilm.cache import StaticKVCacheConfig
         from infinilm.distributed import DistConfig
         from infinilm.infer_engine import GenerationConfig, InferEngine
         from infinilm.modeling_utils import load_model_state_dict_by_file
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
         model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
         device_type = detect_test_device()
@@ -127,7 +126,9 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
         infinilm_outputs = []
         for prompt in FIXED_TEXT_PROMPTS:
             ids = tokenizer.encode(prompt)
-            engine.reset_cache(StaticKVCacheConfig(max_batch_size=1, max_cache_len=4096))
+            engine.reset_cache(
+                StaticKVCacheConfig(max_batch_size=1, max_cache_len=4096)
+            )
             out = engine.generate(
                 infinicore.from_list([ids], dtype=infinicore.int64),
                 GenerationConfig(
@@ -184,7 +185,9 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
                     "os._exit(0)"
                 ),
             ]
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+            proc = subprocess.run(
+                cmd, env=env, capture_output=True, text=True, check=True
+            )
             assert_device_trace_no_cpu_fallback(
                 proc.stdout + "\n" + proc.stderr, expected_device=device_type
             )

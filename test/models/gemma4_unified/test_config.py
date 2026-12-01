@@ -151,7 +151,9 @@ class TestGemma4UnifiedConfig(unittest.TestCase):
                     tmpdir,
                     device=infinicore.device(device_type, 0),
                     distributed_config=DistConfig(1),
-                    cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=32),
+                    cache_config=StaticKVCacheConfig(
+                        max_batch_size=1, max_cache_len=32
+                    ),
                     attention_backend="default",
                 )
 

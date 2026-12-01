@@ -1371,7 +1371,11 @@ def _remap_gemma4_unified(state_dict, config=None):
         if key == "lm_head.weight" and tie_word_embeddings:
             continue
         if key.endswith(".layer_scalar") and len(tensor.shape) == 0:
-            tensor = tensor.view([1]) if isinstance(tensor, infinicore.Tensor) else tensor.reshape(1)
+            tensor = (
+                tensor.view([1])
+                if isinstance(tensor, infinicore.Tensor)
+                else tensor.reshape(1)
+            )
         remapped[key] = tensor
 
     return remapped

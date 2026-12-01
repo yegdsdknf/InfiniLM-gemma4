@@ -30,7 +30,9 @@ class TestGemma4UnifiedAudioInfer(unittest.TestCase):
         self.assertEqual(float(f_sub[0, 100]), 0.0)
 
         # Exact multiple (1280 samples): 2 frames, no padding.
-        f_exact, m_exact = frame_raw_audio_waveform(np.arange(1280, dtype=np.float32), 640)
+        f_exact, m_exact = frame_raw_audio_waveform(
+            np.arange(1280, dtype=np.float32), 640
+        )
         self.assertEqual(f_exact.shape, (2, 640))
         self.assertEqual(m_exact.sum(), 2)
 
@@ -119,7 +121,11 @@ class TestGemma4UnifiedAudioInfer(unittest.TestCase):
             out = engine.generate(
                 infinicore.from_list([tokens], dtype=infinicore.int64),
                 GenerationConfig(
-                    max_new_tokens=3, temperature=1.0, top_k=1, top_p=1.0, stop_on_eos=False
+                    max_new_tokens=3,
+                    temperature=1.0,
+                    top_k=1,
+                    top_p=1.0,
+                    stop_on_eos=False,
                 ),
                 pixel_values=[infinicore.from_numpy(img)],
                 image_position_ids=[infinicore.from_numpy(pos)],

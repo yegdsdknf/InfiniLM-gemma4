@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,7 +96,11 @@ class TestGemma4UnifiedImageInfer(unittest.TestCase):
             out = engine.generate(
                 infinicore.from_list([tokens], dtype=infinicore.int64),
                 GenerationConfig(
-                    max_new_tokens=3, temperature=1.0, top_k=1, top_p=1.0, stop_on_eos=False
+                    max_new_tokens=3,
+                    temperature=1.0,
+                    top_k=1,
+                    top_p=1.0,
+                    stop_on_eos=False,
                 ),
                 pixel_values=[infinicore.from_numpy(img0), infinicore.from_numpy(img1)],
                 image_position_ids=[
