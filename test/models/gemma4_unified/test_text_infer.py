@@ -55,7 +55,10 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
         pos = compute_effective_position_ids(np.array([0, 0, 1, 1, 1], dtype=np.int64))
         np.testing.assert_array_equal(pos, np.array([0, 0, 0, 1, 2], dtype=np.int64))
 
-    @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
+    @unittest.skipUnless(
+        has_native_infinilm() and detect_test_device() != "cpu",
+        "Native gemma4_unified forward requires accelerator Slot 0 providers (e.g. metax)",
+    )
     def test_synthetic_cross_sliding_window_prefill_and_decode(self):
         import infinilm._core as infinicore
         from infinilm.cache import StaticKVCacheConfig

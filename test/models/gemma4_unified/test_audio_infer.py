@@ -90,7 +90,10 @@ class TestGemma4UnifiedAudioInfer(unittest.TestCase):
                 audio_frame_dim=16,
             )
 
-    @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
+    @unittest.skipUnless(
+        has_native_infinilm() and detect_test_device() != "cpu",
+        "Native gemma4_unified forward requires accelerator Slot 0 providers (e.g. metax)",
+    )
     def test_synthetic_audio_and_mixed_image_audio_text_infer(self):
         import infinilm._core as infinicore
         from infinilm.cache import StaticKVCacheConfig

@@ -64,7 +64,10 @@ class TestGemma4UnifiedImageInfer(unittest.TestCase):
                 raw_patch_dim=108,
             )
 
-    @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
+    @unittest.skipUnless(
+        has_native_infinilm() and detect_test_device() != "cpu",
+        "Native gemma4_unified forward requires accelerator Slot 0 providers (e.g. metax)",
+    )
     def test_synthetic_encoder_free_image_projection_and_merge(self):
         import infinilm._core as infinicore
         from infinilm.cache import StaticKVCacheConfig

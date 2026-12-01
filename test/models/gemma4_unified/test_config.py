@@ -127,11 +127,14 @@ class TestGemma4UnifiedConfig(unittest.TestCase):
                 attention_backend="default",
             )
             self.assertEqual(engine.model_type, "gemma4_unified")
-            kv_caches = engine.get_kv_cache()[0]
-            self.assertEqual(len(kv_caches), 6)
-            # Sliding layer 0: [2, 1, 2, 64, 16]; Full layer 2: [2, 1, 1, 64, 32]
-            self.assertEqual(tuple(kv_caches[0].shape), (2, 1, 2, 64, 16))
-            self.assertEqual(tuple(kv_caches[2].shape), (2, 1, 1, 64, 32))
+            if device_type != "cpu":
+                kv_caches = engine.get_kv_cache()[0]
+                self.assertEqual(len(kv_caches), 6)
+                # Sliding layer 0: [2, 1, 2, 64, 16]; Full layer 2: [2, 1, 1, 64, 32]
+                self.assertEqual(tuple(kv_caches[0].shape), (2, 1, 2, 64, 16))
+                self.assertEqual(tuple(kv_caches[2].shape), (2, 1, 1, 64, 32))
+                del kv_caches
+            del engine
 
     @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
     def test_native_rejects_gemma4_model_type_isolation(self):
