@@ -179,7 +179,7 @@ class TestGemma4UnifiedAudioInfer(unittest.TestCase):
             load_model_state_dict_by_file(engine, str(model_dir), dtype=engine.dtype)
 
             rng = np.random.default_rng(123)
-            img = torch.from_numpy(rng.standard_normal((2, 12)).astype(np.float32)).to(
+            img = torch.from_numpy(rng.standard_normal((2, 108)).astype(np.float32)).to(
                 torch.bfloat16
             )
             pos = np.array([[0, 0], [1, 0]], dtype=np.int64)
