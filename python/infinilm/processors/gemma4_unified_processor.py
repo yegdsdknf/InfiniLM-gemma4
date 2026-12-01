@@ -331,11 +331,19 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
 
         self.image_token_id = int(self.config.get("image_token_id", 258880))
         self.audio_token_id = int(self.config.get("audio_token_id", 258881))
+        text_cfg = self.config.get("text_config") or {}
         vision_cfg = self.config.get("vision_config") or {}
         audio_cfg = self.config.get("audio_config") or {}
         model_patch_size = int(vision_cfg.get("model_patch_size", 48))
         self.raw_patch_dim = model_patch_size * model_patch_size * 3
         self.audio_frame_dim = int(audio_cfg.get("output_proj_dims", 640))
+        self.model_dtype_name = str(
+            text_cfg.get("dtype")
+            or text_cfg.get("torch_dtype")
+            or self.config.get("dtype")
+            or self.config.get("torch_dtype")
+            or "bfloat16"
+        )
 
         from transformers import AutoProcessor, AutoTokenizer
 
@@ -397,9 +405,33 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
             **kwargs,
         )
 
-    def prepare_infer_inputs(self, processed_inputs: dict, *, req_id: int = 0) -> dict:
+    @staticmethod
+    def _to_infinicore_float(arr: np.ndarray, dtype_name: str):
+        from .. import _core as infinicore
+
+        norm = str(dtype_name).lower().replace("torch.", "")
+        arr_f32 = np.ascontiguousarray(arr, dtype=np.float32)
+        if norm in ("bfloat16", "bf16"):
+            import torch
+
+            return infinicore.from_torch(
+                torch.from_numpy(arr_f32).to(torch.bfloat16).contiguous()
+            )
+        if norm in ("float16", "fp16", "half"):
+            return infinicore.from_numpy(np.ascontiguousarray(arr_f32, dtype=np.float16))
+        return infinicore.from_numpy(arr_f32)
+
+    def prepare_infer_inputs(
+        self,
+        processed_inputs: dict,
+        *,
+        req_id: int = 0,
+        dtype: Optional[str] = None,
+    ) -> dict:
         """Convert HF Gemma4UnifiedProcessor output dict into InferEngine kwargs."""
         from .. import _core as infinicore
+
+        target_dtype = dtype or self.model_dtype_name
 
         input_ids_np = _to_numpy(processed_inputs["input_ids"]).astype(
             np.int64, copy=False
@@ -444,7 +476,7 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
         }
         if "pixel_values" in spans:
             engine_kwargs["pixel_values"] = [
-                infinicore.from_numpy(arr.astype(np.float32, copy=False))
+                self._to_infinicore_float(arr, target_dtype)
                 for arr in spans["pixel_values"]
             ]
             engine_kwargs["image_position_ids"] = [
@@ -457,7 +489,7 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
             engine_kwargs["visual_token_ranges"] = spans["visual_token_ranges"]
         if "audio_features" in spans:
             engine_kwargs["audio_features"] = [
-                infinicore.from_numpy(arr.astype(np.float32, copy=False))
+                self._to_infinicore_float(arr, target_dtype)
                 for arr in spans["audio_features"]
             ]
             engine_kwargs["audio_bound"] = [

@@ -152,6 +152,65 @@ class TestGemma4UnifiedAudioInfer(unittest.TestCase):
                     audio_req_ids=[0],
                 )
 
+    @unittest.skipUnless(
+        has_native_infinilm() and detect_test_device() != "cpu",
+        "Native gemma4_unified forward requires accelerator Slot 0 providers (e.g. metax)",
+    )
+    def test_synthetic_bfloat16_mixed_image_audio_text_infer(self):
+        import infinilm._core as infinicore
+        import torch
+        from infinilm.cache import StaticKVCacheConfig
+        from infinilm.distributed import DistConfig
+        from infinilm.infer_engine import GenerationConfig, InferEngine
+        from infinilm.modeling_utils import load_model_state_dict_by_file
+
+        device_type = detect_test_device()
+        cfg = make_tiny_unified_config(dtype="bfloat16")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_dir = Path(tmpdir)
+            write_synthetic_checkpoint(model_dir, cfg, sharded=True)
+            engine = InferEngine(
+                str(model_dir),
+                device=infinicore.device(device_type, 0),
+                distributed_config=DistConfig(1),
+                cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=32),
+                attention_backend="default",
+            )
+            load_model_state_dict_by_file(engine, str(model_dir), dtype=engine.dtype)
+
+            rng = np.random.default_rng(123)
+            img = torch.from_numpy(rng.standard_normal((2, 12)).astype(np.float32)).to(
+                torch.bfloat16
+            )
+            pos = np.array([[0, 0], [1, 0]], dtype=np.int64)
+            aud = torch.from_numpy(rng.standard_normal((3, 16)).astype(np.float32)).to(
+                torch.bfloat16
+            )
+            tokens = [2, 238, 240, 240, 242, 10, 239, 241, 241, 241, 243, 11]
+
+            out = engine.generate(
+                infinicore.from_list([tokens], dtype=infinicore.int64),
+                GenerationConfig(
+                    max_new_tokens=3,
+                    temperature=1.0,
+                    top_k=1,
+                    top_p=1.0,
+                    stop_on_eos=False,
+                ),
+                pixel_values=[infinicore.from_torch(img)],
+                image_position_ids=[infinicore.from_numpy(pos)],
+                image_bound=[infinicore.from_list([2, 4], dtype=infinicore.int64)],
+                image_req_ids=[0],
+                visual_token_ranges=[2, 4],
+                audio_features=[infinicore.from_torch(aud)],
+                audio_bound=[infinicore.from_list([7, 10], dtype=infinicore.int64)],
+                audio_req_ids=[0],
+            )
+            self.assertEqual(len(out), 3)
+            suppressed = set(cfg["suppress_tokens"])
+            for tok_tensor in out:
+                self.assertNotIn(int(tok_tensor.to_numpy()[0]), suppressed)
+
 
 if __name__ == "__main__":
     unittest.main()

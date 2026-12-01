@@ -48,10 +48,18 @@ infinilm::runtime::Tensor Gemma4UnifiedMultimodalEmbedder::forward(
     infinilm::runtime::Tensor x = features;
     if (x->dtype() != dtype_) {
         auto casted = infinilm::runtime::Tensor::empty(runtime, x->shape(), dtype_);
+        const auto cast_cfg = infini::ops::Cast::DefaultConfig(runtime.device().type());
+        if (!infini::ops::Cast::CanMake(
+                cast_cfg,
+                infinilm::execution::detail::view(x),
+                infinilm::execution::detail::view(casted))) {
+            throw std::invalid_argument(
+                "Gemma4UnifiedMultimodalEmbedder received feature dtype mismatch on a device "
+                "without infini::ops::Cast; convert inputs to the model dtype before forward");
+        }
         infinilm::execution::submit<infini::ops::Cast>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Cast::DefaultConfig(runtime.device().type()),
-            x, casted);
+            cast_cfg, x, casted);
         INFINILM_TRACE_OP(Cast, casted);
         x = std::move(casted);
     }
@@ -143,9 +151,18 @@ infinilm::runtime::Tensor Gemma4UnifiedImageProjection::forward(
     infinilm::runtime::Tensor x = pixel_values;
     if (x->dtype() != dtype_) {
         auto casted = infinilm::runtime::Tensor::empty(runtime, x->shape(), dtype_);
+        const auto cast_cfg = infini::ops::Cast::DefaultConfig(dev);
+        if (!infini::ops::Cast::CanMake(
+                cast_cfg,
+                infinilm::execution::detail::view(x),
+                infinilm::execution::detail::view(casted))) {
+            throw std::invalid_argument(
+                "Gemma4UnifiedImageProjection received pixel_values dtype mismatch on a device "
+                "without infini::ops::Cast; convert pixel_values to the model dtype before forward");
+        }
         infinilm::execution::submit<infini::ops::Cast>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Cast::DefaultConfig(dev), x, casted);
+            cast_cfg, x, casted);
         INFINILM_TRACE_OP(Cast, casted);
         x = std::move(casted);
     }

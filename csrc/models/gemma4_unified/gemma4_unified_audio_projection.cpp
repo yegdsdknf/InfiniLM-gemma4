@@ -48,9 +48,18 @@ infinilm::runtime::Tensor Gemma4UnifiedAudioProjection::forward(
     infinilm::runtime::Tensor x = audio_features;
     if (x->dtype() != dtype_) {
         auto casted = infinilm::runtime::Tensor::empty(runtime, x->shape(), dtype_);
+        const auto cast_cfg = infini::ops::Cast::DefaultConfig(dev);
+        if (!infini::ops::Cast::CanMake(
+                cast_cfg,
+                infinilm::execution::detail::view(x),
+                infinilm::execution::detail::view(casted))) {
+            throw std::invalid_argument(
+                "Gemma4UnifiedAudioProjection received audio_features dtype mismatch on a device "
+                "without infini::ops::Cast; convert audio_features to the model dtype before forward");
+        }
         infinilm::execution::submit<infini::ops::Cast>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Cast::DefaultConfig(dev), x, casted);
+            cast_cfg, x, casted);
         INFINILM_TRACE_OP(Cast, casted);
         x = std::move(casted);
     }

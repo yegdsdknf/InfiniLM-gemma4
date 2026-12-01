@@ -295,7 +295,12 @@ def expected_weight_shapes(config: dict) -> Dict[str, Tuple[int, ...]]:
     return shapes
 
 
-def write_safetensors_file(path: Path, tensors: Dict[str, np.ndarray]) -> None:
+def write_safetensors_file(
+    path: Path,
+    tensors: Dict[str, np.ndarray],
+    *,
+    as_bfloat16: bool = False,
+) -> None:
     """Write a valid safetensors archive using pure NumPy + stdlib struct."""
     header: Dict[str, object] = {"__metadata__": {"format": "pt"}}
     offset = 0
@@ -308,8 +313,16 @@ def write_safetensors_file(path: Path, tensors: Dict[str, np.ndarray]) -> None:
     }
     for name in sorted(tensors.keys()):
         arr = np.ascontiguousarray(tensors[name])
-        sf_dtype = dtype_map[arr.dtype]
-        raw = arr.tobytes()
+        if as_bfloat16 and arr.dtype == np.float32:
+            # Round-to-nearest-even FP32 -> BF16 in pure NumPy.
+            u32 = arr.view(np.uint32)
+            rounding = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+            bf16_u16 = ((u32 + rounding) >> np.uint32(16)).astype(np.uint16)
+            sf_dtype = "BF16"
+            raw = bf16_u16.tobytes()
+        else:
+            sf_dtype = dtype_map[arr.dtype]
+            raw = arr.tobytes()
         header[name] = {
             "dtype": sf_dtype,
             "shape": list(arr.shape),
@@ -371,8 +384,19 @@ def write_synthetic_checkpoint(
     if extra_tensors:
         tensors.update(extra_tensors)
 
+    target_dtype = str(
+        config.get("text_config", {}).get("dtype")
+        or config.get("dtype")
+        or "float32"
+    ).lower()
+    as_bf16 = target_dtype in ("bfloat16", "bf16")
+    if target_dtype in ("float16", "fp16"):
+        tensors = {k: v.astype(np.float16) for k, v in tensors.items()}
+
     if not sharded:
-        write_safetensors_file(model_dir / "model.safetensors", tensors)
+        write_safetensors_file(
+            model_dir / "model.safetensors", tensors, as_bfloat16=as_bf16
+        )
     else:
         keys = sorted(tensors.keys())
         mid = max(1, len(keys) // 2)
@@ -380,12 +404,17 @@ def write_synthetic_checkpoint(
         shard2 = {k: tensors[k] for k in keys[mid:]}
         f1 = "model-00001-of-00002.safetensors"
         f2 = "model-00002-of-00002.safetensors"
-        write_safetensors_file(model_dir / f1, shard1)
-        write_safetensors_file(model_dir / f2, shard2)
+        write_safetensors_file(model_dir / f1, shard1, as_bfloat16=as_bf16)
+        write_safetensors_file(model_dir / f2, shard2, as_bfloat16=as_bf16)
         weight_map = {k: f1 for k in shard1}
         weight_map.update({k: f2 for k in shard2})
+        elem_bytes = 2 if as_bf16 else None
+        total_size = sum(
+            (t.size * elem_bytes if elem_bytes is not None else t.nbytes)
+            for t in tensors.values()
+        )
         index = {
-            "metadata": {"total_size": sum(t.nbytes for t in tensors.values())},
+            "metadata": {"total_size": total_size},
             "weight_map": weight_map,
         }
         with open(model_dir / "model.safetensors.index.json", "w") as f:

@@ -439,15 +439,23 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
     auto K_t = K->permute({0, 2, 1}); // [B * num_kv, D, kv_len]
 
     const auto dev = runtime.device().type();
+    auto attn_scores = infinilm::runtime::Tensor::empty(
+        runtime, {batch_size * num_key_value_heads_, ngroup * seq_len, kv_len}, Q->dtype());
     const auto selected_gemm = infini::ops::Gemm::DefaultConfig(dev);
+    infini::ops::GemmConfig full_fp32_config{infini::ops::GemmConfig::Fp32Precision::FullFp32};
+    full_fp32_config.set_implementation_index(selected_gemm.implementation_index());
+    const bool use_full_fp32 = (Q->dtype() == infinilm::runtime::DataType::kFloat32)
+                            && infini::ops::Gemm::CanMake(
+                                   full_fp32_config,
+                                   infinilm::execution::detail::view(Q),
+                                   infinilm::execution::detail::view(K_t),
+                                   infinilm::execution::detail::view(attn_scores));
     infini::ops::GemmConfig gemm_config{
-        Q->dtype() == infinilm::runtime::DataType::kFloat32
+        use_full_fp32
             ? infini::ops::GemmConfig::Fp32Precision::FullFp32
             : infini::ops::GemmConfig::Fp32Precision::DefaultFast};
     gemm_config.set_implementation_index(selected_gemm.implementation_index());
 
-    auto attn_scores = infinilm::runtime::Tensor::empty(
-        runtime, {batch_size * num_key_value_heads_, ngroup * seq_len, kv_len}, Q->dtype());
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         gemm_config, Q, K_t,

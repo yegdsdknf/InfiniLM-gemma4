@@ -69,11 +69,16 @@ private:
     // Allocated only when tie_word_embeddings == false; otherwise shares embed_tokens storage directly.
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
 
-    // Device-side FP32 constants for final_logit_softcapping:
+    // Device-side constants for final_logit_softcapping:
     // cap * tanh(x / cap) = (2 * cap) * sigmoid((2 / cap) * x) - cap
+    // FP32 constants are used whenever logits are FP32 or device supports Cast;
+    // model-dtype constants are used on devices without native Cast (e.g. MetaX BF16).
     infinilm::runtime::Tensor softcap_inv_half_cap_;
     infinilm::runtime::Tensor softcap_two_cap_;
     infinilm::runtime::Tensor softcap_neg_cap_;
+    infinilm::runtime::Tensor softcap_inv_half_cap_model_;
+    infinilm::runtime::Tensor softcap_two_cap_model_;
+    infinilm::runtime::Tensor softcap_neg_cap_model_;
 };
 
 } // namespace infinilm::models::gemma4_unified

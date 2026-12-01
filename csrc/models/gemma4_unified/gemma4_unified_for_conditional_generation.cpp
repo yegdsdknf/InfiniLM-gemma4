@@ -287,6 +287,24 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
                 runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
                 infini::ops::Fill::DefaultConfig(dev),
                 softcap_neg_cap_, -cap, softcap_neg_cap_);
+
+            if (config_.dtype != infinilm::runtime::DataType::kFloat32) {
+                softcap_inv_half_cap_model_ = infinilm::runtime::Tensor::empty(runtime, {1}, config_.dtype);
+                softcap_two_cap_model_ = infinilm::runtime::Tensor::empty(runtime, {1}, config_.dtype);
+                softcap_neg_cap_model_ = infinilm::runtime::Tensor::empty(runtime, {1}, config_.dtype);
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Fill::DefaultConfig(dev),
+                    softcap_inv_half_cap_model_, 2.0 / cap, softcap_inv_half_cap_model_);
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Fill::DefaultConfig(dev),
+                    softcap_two_cap_model_, 2.0 * cap, softcap_two_cap_model_);
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Fill::DefaultConfig(dev),
+                    softcap_neg_cap_model_, -cap, softcap_neg_cap_model_);
+            }
         }
 
         validate_model_checkpoint_contract(config_, state_dict_keys(), state_required_keys());
@@ -312,34 +330,59 @@ infinilm::runtime::Tensor Gemma4UnifiedForConditionalGeneration::apply_softcap_a
     infinilm::runtime::Tensor out = logits;
 
     if (config_.final_logit_softcapping.has_value()) {
-        // Exact FP32 identity using Slot 0 ops: cap * tanh(x / cap) = 2*cap * sigmoid(2*x / cap) - cap.
-        infinilm::runtime::Tensor fp32_logits = out;
-        const bool need_cast = (out->dtype() != infinilm::runtime::DataType::kFloat32);
-        if (need_cast) {
-            fp32_logits = infinilm::runtime::Tensor::empty(runtime, out->shape(), infinilm::runtime::DataType::kFloat32);
-            infinilm::execution::submit<infini::ops::Cast>(
-                runtime, policy, infini::ops::Cast::DefaultConfig(dev), out, fp32_logits);
-            INFINILM_TRACE_OP(Cast, fp32_logits);
+        // Exact identity using Slot 0 ops: cap * tanh(x / cap) = 2*cap * sigmoid(2*x / cap) - cap.
+        // Prefer FP32 when logits are already FP32 or the device provides native Cast;
+        // on devices without Cast (e.g. MetaX BF16), execute directly in model dtype on device
+        // (MetaX Mul/Sigmoid/Add kernels compute internally in FP32).
+        const bool is_fp32 = (out->dtype() == infinilm::runtime::DataType::kFloat32);
+        infinilm::runtime::Tensor work = out;
+        infinilm::runtime::Tensor inv_half_cap = softcap_inv_half_cap_;
+        infinilm::runtime::Tensor two_cap = softcap_two_cap_;
+        infinilm::runtime::Tensor neg_cap = softcap_neg_cap_;
+        bool casted_to_fp32 = false;
+
+        if (!is_fp32) {
+            auto cast_cfg = infini::ops::Cast::DefaultConfig(dev);
+            auto fp32_buf = infinilm::runtime::Tensor::empty(runtime, out->shape(), infinilm::runtime::DataType::kFloat32);
+            if (infini::ops::Cast::CanMake(
+                    cast_cfg,
+                    infinilm::execution::detail::view(out),
+                    infinilm::execution::detail::view(fp32_buf))
+                && infini::ops::Cast::CanMake(
+                    cast_cfg,
+                    infinilm::execution::detail::view(fp32_buf),
+                    infinilm::execution::detail::view(out))) {
+                infinilm::execution::submit<infini::ops::Cast>(
+                    runtime, policy, cast_cfg, out, fp32_buf);
+                INFINILM_TRACE_OP(Cast, fp32_buf);
+                work = std::move(fp32_buf);
+                casted_to_fp32 = true;
+            } else {
+                inv_half_cap = softcap_inv_half_cap_model_;
+                two_cap = softcap_two_cap_model_;
+                neg_cap = softcap_neg_cap_model_;
+            }
         }
+
         infinilm::execution::submit<infini::ops::Mul>(
             runtime, policy, infini::ops::Mul::DefaultConfig(dev),
-            fp32_logits, softcap_inv_half_cap_, fp32_logits);
-        INFINILM_TRACE_OP(Mul, fp32_logits);
+            work, inv_half_cap, work);
+        INFINILM_TRACE_OP(Mul, work);
         infinilm::execution::submit<infini::ops::Sigmoid>(
             runtime, policy, infini::ops::Sigmoid::DefaultConfig(dev),
-            fp32_logits, fp32_logits);
-        INFINILM_TRACE_OP(Sigmoid, fp32_logits);
+            work, work);
+        INFINILM_TRACE_OP(Sigmoid, work);
         infinilm::execution::submit<infini::ops::Mul>(
             runtime, policy, infini::ops::Mul::DefaultConfig(dev),
-            fp32_logits, softcap_two_cap_, fp32_logits);
-        INFINILM_TRACE_OP(Mul, fp32_logits);
+            work, two_cap, work);
+        INFINILM_TRACE_OP(Mul, work);
         infinilm::execution::submit<infini::ops::Add>(
             runtime, policy, infini::ops::Add::DefaultConfig(dev),
-            fp32_logits, softcap_neg_cap_, fp32_logits);
-        INFINILM_TRACE_OP(Add, fp32_logits);
-        if (need_cast) {
+            work, neg_cap, work);
+        INFINILM_TRACE_OP(Add, work);
+        if (casted_to_fp32) {
             infinilm::execution::submit<infini::ops::Cast>(
-                runtime, policy, infini::ops::Cast::DefaultConfig(dev), fp32_logits, out);
+                runtime, policy, infini::ops::Cast::DefaultConfig(dev), work, out);
             INFINILM_TRACE_OP(Cast, out);
         }
     }
