@@ -99,6 +99,12 @@ public:
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
 
+        /// Optional encoder-free multimodal fields (image 2D patch coordinates & audio frames).
+        std::optional<std::vector<infinilm::runtime::Tensor>> image_position_ids;
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_features;
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_bound;
+        std::optional<std::vector<size_t>> audio_req_ids;
+
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,
             ForwardContext &forward_context,

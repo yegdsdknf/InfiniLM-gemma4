@@ -67,6 +67,14 @@ public:
         /// Preserve logits for every packed position for speculative/MTP callers.
         bool sample_all_positions{false};
         size_t logical_kv_upper_bound{0};
+        /// Per-image 2D patch coordinates [N_patches, 2] (int64) for encoder-free vision models.
+        std::optional<std::vector<infinilm::runtime::Tensor>> image_position_ids;
+        /// Per-audio raw waveform frames [N_frames, frame_dim] for unified audio models.
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_features;
+        /// Per-audio placeholder token bounds [start, end) in request-local coordinates.
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_bound;
+        /// Request index for each entry in audio_features.
+        std::optional<std::vector<size_t>> audio_req_ids;
     };
 
     struct Output {

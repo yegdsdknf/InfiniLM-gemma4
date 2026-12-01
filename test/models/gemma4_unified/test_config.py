@@ -1,0 +1,160 @@
+"""Config parsing and model_type isolation tests for gemma4_unified."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from _common import (
+    detect_test_device,
+    expected_weight_shapes,
+    has_native_infinilm,
+    make_official_12b_config,
+    make_tiny_unified_config,
+)
+
+
+class TestGemma4UnifiedConfig(unittest.TestCase):
+    def test_official_12b_heterogeneous_spec(self):
+        cfg = make_official_12b_config()
+        self.assertEqual(cfg["model_type"], "gemma4_unified")
+        self.assertNotEqual(cfg["model_type"], "gemma4")
+
+        tc = cfg["text_config"]
+        self.assertEqual(tc["model_type"], "gemma4_unified_text")
+        self.assertEqual(tc["num_hidden_layers"], 48)
+        self.assertEqual(tc["hidden_size"], 3840)
+        self.assertEqual(tc["intermediate_size"], 15360)
+        self.assertEqual(tc["vocab_size"], 262144)
+        self.assertEqual(tc["max_position_embeddings"], 262144)
+        self.assertEqual(tc["sliding_window"], 1024)
+        self.assertEqual(tc["use_bidirectional_attention"], "vision")
+        self.assertTrue(tc["attention_k_eq_v"])
+        self.assertEqual(tc["num_kv_shared_layers"], 0)
+
+        sliding_layers = [
+            i for i, lt in enumerate(tc["layer_types"]) if lt == "sliding_attention"
+        ]
+        full_layers = [
+            i for i, lt in enumerate(tc["layer_types"]) if lt == "full_attention"
+        ]
+        self.assertEqual(len(sliding_layers), 40)
+        self.assertEqual(len(full_layers), 8)
+        self.assertEqual(full_layers, [5, 11, 17, 23, 29, 35, 41, 47])
+
+        # Sliding: 16Q / 8KV, d=256; Full: 16Q / 1KV, d=512
+        self.assertEqual(tc["num_attention_heads"], 16)
+        self.assertEqual(tc["num_key_value_heads"], 8)
+        self.assertEqual(tc["head_dim"], 256)
+        self.assertEqual(tc["num_global_key_value_heads"], 1)
+        self.assertEqual(tc["global_head_dim"], 512)
+
+        # Dual-theta RoPE / proportional RoPE
+        rope = tc["rope_parameters"]
+        self.assertEqual(rope["sliding_attention"]["rope_theta"], 10000.0)
+        self.assertEqual(rope["sliding_attention"]["rope_type"], "default")
+        self.assertEqual(rope["full_attention"]["rope_theta"], 1000000.0)
+        self.assertEqual(rope["full_attention"]["rope_type"], "proportional")
+        self.assertEqual(rope["full_attention"]["partial_rotary_factor"], 0.25)
+
+        # Encoder-free vision & audio configs
+        vc = cfg["vision_config"]
+        self.assertEqual(vc["model_type"], "gemma4_unified_vision")
+        self.assertEqual(vc["model_patch_size"] ** 2 * 3, 6912)
+        self.assertEqual(vc["mm_posemb_size"], 1120)
+        self.assertEqual(vc["mm_embed_dim"], 3840)
+        ac = cfg["audio_config"]
+        self.assertEqual(ac["model_type"], "gemma4_unified_audio")
+        self.assertEqual(ac["output_proj_dims"], 640)
+
+        # Verify checkpoint shape contract matches heterogeneous layers & encoder-free projections.
+        shapes = expected_weight_shapes(cfg)
+        self.assertNotIn("lm_head.weight", shapes)
+        self.assertEqual(
+            shapes["model.language_model.embed_tokens.weight"], (262144, 3840)
+        )
+        # Sliding layer 0 has v_proj [2048, 3840]
+        self.assertEqual(
+            shapes["model.language_model.layers.0.self_attn.q_proj.weight"],
+            (4096, 3840),
+        )
+        self.assertEqual(
+            shapes["model.language_model.layers.0.self_attn.v_proj.weight"],
+            (2048, 3840),
+        )
+        # Full layer 5 has NO v_proj, q_proj [8192, 3840], k_proj [512, 3840]
+        self.assertNotIn(
+            "model.language_model.layers.5.self_attn.v_proj.weight", shapes
+        )
+        self.assertEqual(
+            shapes["model.language_model.layers.5.self_attn.q_proj.weight"],
+            (8192, 3840),
+        )
+        self.assertEqual(
+            shapes["model.language_model.layers.5.self_attn.k_proj.weight"],
+            (512, 3840),
+        )
+
+    def test_processor_registry_mapping(self):
+        from infinilm.processors.processor import _BUILTIN_PROCESSORS
+
+        self.assertIn("gemma4_unified", _BUILTIN_PROCESSORS)
+        self.assertNotIn("gemma4", _BUILTIN_PROCESSORS)
+        self.assertEqual(
+            _BUILTIN_PROCESSORS["gemma4_unified"],
+            ("gemma4_unified_processor", "Gemma4UnifiedProcessor"),
+        )
+
+    @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
+    def test_native_registration_and_256k_config_parse(self):
+        import infinilm._core as infinicore
+        from infinilm.cache import StaticKVCacheConfig
+        from infinilm.distributed import DistConfig
+        from infinilm.infer_engine import InferEngine
+
+        device_type = detect_test_device()
+        cfg = make_tiny_unified_config(max_position_embeddings=262144)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(Path(tmpdir) / "config.json", "w") as f:
+                json.dump(cfg, f)
+            engine = InferEngine(
+                tmpdir,
+                device=infinicore.device(device_type, 0),
+                distributed_config=DistConfig(1),
+                cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=64),
+                attention_backend="default",
+            )
+            self.assertEqual(engine.model_type, "gemma4_unified")
+            kv_caches = engine.get_kv_cache()[0]
+            self.assertEqual(len(kv_caches), 6)
+            # Sliding layer 0: [2, 1, 2, 64, 16]; Full layer 2: [2, 1, 1, 64, 32]
+            self.assertEqual(tuple(kv_caches[0].shape), (2, 1, 2, 64, 16))
+            self.assertEqual(tuple(kv_caches[2].shape), (2, 1, 1, 64, 32))
+
+    @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
+    def test_native_rejects_gemma4_model_type_isolation(self):
+        import infinilm._core as infinicore
+        from infinilm.cache import StaticKVCacheConfig
+        from infinilm.distributed import DistConfig
+        from infinilm.infer_engine import InferEngine
+
+        device_type = detect_test_device()
+        cfg = make_tiny_unified_config()
+        cfg["model_type"] = "gemma4"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(Path(tmpdir) / "config.json", "w") as f:
+                json.dump(cfg, f)
+            with self.assertRaises(Exception):
+                InferEngine(
+                    tmpdir,
+                    device=infinicore.device(device_type, 0),
+                    distributed_config=DistConfig(1),
+                    cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=32),
+                    attention_backend="default",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

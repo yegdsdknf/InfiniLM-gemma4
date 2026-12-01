@@ -310,7 +310,7 @@ def load_model_state_dict_by_file(
         "backbone.embeddings.weight"
         if remapper is _remap_mamba
         else "model.language_model.embed_tokens.weight"
-        if is_qwen35
+        if is_qwen35 or remapper is _remap_gemma4_unified
         else "model.embed_tokens.weight"
     )
     # Ernie uses selected native reads through its single group iterator below.
@@ -329,6 +329,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_5,
                 _remap_qwen3_5_moe,
                 _remap_kimi_k3,
+                _remap_gemma4_unified,
             )
             or (
                 remapper is _remap_baichuan
@@ -1328,6 +1329,54 @@ def _remap_kimi_k3(state_dict, config):
     return state_dict
 
 
+def _remap_gemma4_unified(state_dict, config=None):
+    """Validate and adapt Gemma 4 Unified checkpoint keys without mutating layout.
+
+    Gemma 4 Unified checkpoints use canonical Hugging Face prefixes:
+      - model.language_model.embed_tokens.weight (tied with lm_head when enabled)
+      - model.language_model.layers.{i}.* (including layer_scalar; no v_proj on full layers when attention_k_eq_v=True)
+      - model.language_model.norm.weight
+      - model.embed_vision.* (encoder-free vision projection)
+      - model.embed_audio.* (encoder-free audio projection)
+
+    Both single-file (`model.safetensors`) and sharded (`model.safetensors.index.json`)
+    layouts are supported by `load_model_state_dict_by_file`.
+    """
+    hf_config = config or {}
+    text_config = hf_config.get("text_config", hf_config)
+    layer_types = text_config.get("layer_types") or []
+    attention_k_eq_v = bool(text_config.get("attention_k_eq_v", True))
+    tie_word_embeddings = _declares_tied_embeddings(hf_config)
+
+    remapped = {}
+    for key, tensor in state_dict.items():
+        if attention_k_eq_v and key.endswith(
+            (".self_attn.v_proj.weight", ".self_attn.v_proj.bias")
+        ):
+            match = re.match(r"^model\.language_model\.layers\.(\d+)\.", key)
+            if match is not None:
+                layer_idx = int(match.group(1))
+                if (
+                    layer_idx < len(layer_types)
+                    and layer_types[layer_idx] == "full_attention"
+                ):
+                    raise ValueError(
+                        f"gemma4_unified full_attention layer {layer_idx} must not "
+                        f"provide v_proj when attention_k_eq_v=True: {key}"
+                    )
+        # When tied embeddings are enabled, C++ shares embed_tokens storage directly
+        # without duplicating a 2GB lm_head parameter. Reject unexpected lm_head
+        # unless it is explicitly absent; if a synthetic tied checkpoint duplicates
+        # lm_head.weight, keep it only when tie_word_embeddings is False.
+        if key == "lm_head.weight" and tie_word_embeddings:
+            continue
+        if key.endswith(".layer_scalar") and len(tensor.shape) == 0:
+            tensor = tensor.view([1]) if isinstance(tensor, infinicore.Tensor) else tensor.reshape(1)
+        remapped[key] = tensor
+
+    return remapped
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1339,4 +1388,5 @@ _WEIGHT_REMAPPER = {
     "qwen3_5_moe": _remap_qwen3_5_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
+    "gemma4_unified": _remap_gemma4_unified,
 }

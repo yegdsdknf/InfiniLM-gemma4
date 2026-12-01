@@ -1,0 +1,417 @@
+"""Shared fixtures and synthetic safetensors utilities for gemma4_unified tests."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import struct
+import sys
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PYTHON_ROOT = REPO_ROOT / "python"
+if str(PYTHON_ROOT) not in sys.path:
+    sys.path.insert(0, str(PYTHON_ROOT))
+
+
+def has_native_infinilm() -> bool:
+    try:
+        import _infinilm  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def detect_test_device() -> str:
+    env_dev = os.environ.get("GEMMA4_UNIFIED_DEVICE")
+    if env_dev:
+        return env_dev
+    if not has_native_infinilm():
+        return "cpu"
+    import infinilm._core as core
+
+    for candidate in ("metax", "cuda", "cpu"):
+        try:
+            if core.get_device_count(candidate) > 0:
+                return candidate
+        except Exception:
+            continue
+    return "cpu"
+
+
+def make_official_12b_config() -> dict:
+    """Exact google/gemma-4-12B-it nested configuration."""
+    layer_types = []
+    for i in range(48):
+        layer_types.append(
+            "full_attention" if (i + 1) % 6 == 0 else "sliding_attention"
+        )
+    return {
+        "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+        "model_type": "gemma4_unified",
+        "dtype": "bfloat16",
+        "tie_word_embeddings": True,
+        "image_token_id": 258880,
+        "audio_token_id": 258881,
+        "video_token_id": 258884,
+        "boi_token_id": 255999,
+        "eoi_token_id": 258882,
+        "boa_token_id": 256000,
+        "eoa_token_index": 258883,
+        "eos_token_id": [1, 106],
+        "suppress_tokens": [258883, 258882],
+        "text_config": {
+            "model_type": "gemma4_unified_text",
+            "attention_bias": False,
+            "attention_dropout": 0.0,
+            "attention_k_eq_v": True,
+            "bos_token_id": 2,
+            "enable_moe_block": False,
+            "eos_token_id": 1,
+            "final_logit_softcapping": 30.0,
+            "global_head_dim": 512,
+            "head_dim": 256,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "hidden_size": 3840,
+            "hidden_size_per_layer_input": 0,
+            "intermediate_size": 15360,
+            "layer_types": layer_types,
+            "max_position_embeddings": 262144,
+            "num_attention_heads": 16,
+            "num_global_key_value_heads": 1,
+            "num_hidden_layers": 48,
+            "num_key_value_heads": 8,
+            "num_kv_shared_layers": 0,
+            "pad_token_id": 0,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {
+                "full_attention": {
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 1000000.0,
+                    "rope_type": "proportional",
+                },
+                "sliding_attention": {
+                    "rope_theta": 10000.0,
+                    "rope_type": "default",
+                },
+            },
+            "sliding_window": 1024,
+            "tie_word_embeddings": True,
+            "use_bidirectional_attention": "vision",
+            "use_cache": True,
+            "use_double_wide_mlp": False,
+            "vocab_size": 262144,
+        },
+        "vision_config": {
+            "model_type": "gemma4_unified_vision",
+            "mm_embed_dim": 3840,
+            "mm_posemb_size": 1120,
+            "model_patch_size": 48,
+            "num_soft_tokens": 280,
+            "output_proj_dims": 3840,
+            "patch_size": 16,
+            "pooling_kernel_size": 3,
+            "rms_norm_eps": 1e-6,
+        },
+        "audio_config": {
+            "model_type": "gemma4_unified_audio",
+            "audio_embed_dim": 640,
+            "audio_samples_per_token": 640,
+            "hidden_size": 640,
+            "output_proj_dims": 640,
+            "rms_norm_eps": 1e-6,
+        },
+    }
+
+
+def make_tiny_unified_config(
+    *,
+    num_layers: int = 6,
+    tie_word_embeddings: bool = True,
+    dtype: str = "float32",
+    sliding_window: int = 8,
+    max_position_embeddings: int = 262144,
+) -> dict:
+    """Small heterogeneous gemma4_unified config for fast native unit tests."""
+    layer_types = [
+        "full_attention" if (i + 1) % 3 == 0 else "sliding_attention"
+        for i in range(num_layers)
+    ]
+    return {
+        "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+        "model_type": "gemma4_unified",
+        "dtype": dtype,
+        "torch_dtype": dtype,
+        "tie_word_embeddings": tie_word_embeddings,
+        "image_token_id": 240,
+        "audio_token_id": 241,
+        "video_token_id": 244,
+        "boi_token_id": 238,
+        "eoi_token_id": 242,
+        "boa_token_id": 239,
+        "eoa_token_index": 243,
+        "eos_token_id": [1, 106, 50],
+        "suppress_tokens": [243, 242],
+        "text_config": {
+            "model_type": "gemma4_unified_text",
+            "attention_bias": False,
+            "attention_k_eq_v": True,
+            "bos_token_id": 2,
+            "enable_moe_block": False,
+            "eos_token_id": 1,
+            "final_logit_softcapping": 30.0,
+            "global_head_dim": 32,
+            "head_dim": 16,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "hidden_size": 64,
+            "hidden_size_per_layer_input": 0,
+            "intermediate_size": 128,
+            "layer_types": layer_types,
+            "max_position_embeddings": max_position_embeddings,
+            "num_attention_heads": 4,
+            "num_global_key_value_heads": 1,
+            "num_hidden_layers": num_layers,
+            "num_key_value_heads": 2,
+            "num_kv_shared_layers": 0,
+            "pad_token_id": 0,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {
+                "full_attention": {
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 1000000.0,
+                    "rope_type": "proportional",
+                },
+                "sliding_attention": {
+                    "rope_theta": 10000.0,
+                    "rope_type": "default",
+                },
+            },
+            "sliding_window": sliding_window,
+            "tie_word_embeddings": tie_word_embeddings,
+            "use_bidirectional_attention": "vision",
+            "use_cache": True,
+            "use_double_wide_mlp": False,
+            "vocab_size": 256,
+        },
+        "vision_config": {
+            "model_type": "gemma4_unified_vision",
+            "mm_embed_dim": 64,
+            "mm_posemb_size": 32,
+            "model_patch_size": 6,
+            "num_soft_tokens": 16,
+            "output_proj_dims": 64,
+            "patch_size": 2,
+            "pooling_kernel_size": 3,
+            "rms_norm_eps": 1e-6,
+        },
+        "audio_config": {
+            "model_type": "gemma4_unified_audio",
+            "audio_embed_dim": 16,
+            "audio_samples_per_token": 16,
+            "hidden_size": 16,
+            "output_proj_dims": 16,
+            "rms_norm_eps": 1e-6,
+        },
+    }
+
+
+def expected_weight_shapes(config: dict) -> Dict[str, Tuple[int, ...]]:
+    """Compute canonical HF checkpoint tensor name -> shape mapping for gemma4_unified."""
+    tc = config["text_config"]
+    hidden = tc["hidden_size"]
+    vocab = tc["vocab_size"]
+    mid = tc["intermediate_size"]
+    n_heads = tc["num_attention_heads"]
+    n_kv = tc["num_key_value_heads"]
+    n_global_kv = tc.get("num_global_key_value_heads", n_kv)
+    head_dim = tc["head_dim"]
+    global_head_dim = tc.get("global_head_dim", head_dim)
+    k_eq_v = bool(tc.get("attention_k_eq_v", True))
+    layer_types = tc["layer_types"]
+
+    shapes: Dict[str, Tuple[int, ...]] = {
+        "model.language_model.embed_tokens.weight": (vocab, hidden),
+        "model.language_model.norm.weight": (hidden,),
+    }
+    for idx, ltype in enumerate(layer_types):
+        p = f"model.language_model.layers.{idx}."
+        is_full = ltype == "full_attention"
+        use_k_eq_v = k_eq_v and is_full
+        hd = global_head_dim if is_full else head_dim
+        kv = n_global_kv if use_k_eq_v else n_kv
+        shapes[p + "input_layernorm.weight"] = (hidden,)
+        shapes[p + "post_attention_layernorm.weight"] = (hidden,)
+        shapes[p + "pre_feedforward_layernorm.weight"] = (hidden,)
+        shapes[p + "post_feedforward_layernorm.weight"] = (hidden,)
+        shapes[p + "layer_scalar"] = (1,)
+        shapes[p + "self_attn.q_proj.weight"] = (n_heads * hd, hidden)
+        shapes[p + "self_attn.k_proj.weight"] = (kv * hd, hidden)
+        if not use_k_eq_v:
+            shapes[p + "self_attn.v_proj.weight"] = (kv * hd, hidden)
+        shapes[p + "self_attn.o_proj.weight"] = (hidden, n_heads * hd)
+        shapes[p + "self_attn.q_norm.weight"] = (hd,)
+        shapes[p + "self_attn.k_norm.weight"] = (hd,)
+        shapes[p + "mlp.gate_proj.weight"] = (mid, hidden)
+        shapes[p + "mlp.up_proj.weight"] = (mid, hidden)
+        shapes[p + "mlp.down_proj.weight"] = (hidden, mid)
+
+    vc = config.get("vision_config")
+    if vc:
+        patch_dim = vc["model_patch_size"] ** 2 * 3
+        mm_dim = vc["mm_embed_dim"]
+        shapes["model.embed_vision.patch_ln1.weight"] = (patch_dim,)
+        shapes["model.embed_vision.patch_ln1.bias"] = (patch_dim,)
+        shapes["model.embed_vision.patch_dense.weight"] = (mm_dim, patch_dim)
+        shapes["model.embed_vision.patch_dense.bias"] = (mm_dim,)
+        shapes["model.embed_vision.patch_ln2.weight"] = (mm_dim,)
+        shapes["model.embed_vision.patch_ln2.bias"] = (mm_dim,)
+        shapes["model.embed_vision.pos_embedding"] = (vc["mm_posemb_size"], 2, mm_dim)
+        shapes["model.embed_vision.pos_norm.weight"] = (mm_dim,)
+        shapes["model.embed_vision.pos_norm.bias"] = (mm_dim,)
+        shapes[
+            "model.embed_vision.multimodal_embedder.embedding_projection.weight"
+        ] = (hidden, vc["output_proj_dims"])
+
+    ac = config.get("audio_config")
+    if ac:
+        shapes["model.embed_audio.embedding_projection.weight"] = (
+            hidden,
+            ac["output_proj_dims"],
+        )
+
+    if not config.get("tie_word_embeddings", True):
+        shapes["lm_head.weight"] = (vocab, hidden)
+
+    return shapes
+
+
+def write_safetensors_file(path: Path, tensors: Dict[str, np.ndarray]) -> None:
+    """Write a valid safetensors archive using pure NumPy + stdlib struct."""
+    header: Dict[str, object] = {"__metadata__": {"format": "pt"}}
+    offset = 0
+    chunks: List[bytes] = []
+    dtype_map = {
+        np.dtype(np.float32): "F32",
+        np.dtype(np.float16): "F16",
+        np.dtype(np.int64): "I64",
+        np.dtype(np.int32): "I32",
+    }
+    for name in sorted(tensors.keys()):
+        arr = np.ascontiguousarray(tensors[name])
+        sf_dtype = dtype_map[arr.dtype]
+        raw = arr.tobytes()
+        header[name] = {
+            "dtype": sf_dtype,
+            "shape": list(arr.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        chunks.append(raw)
+        offset += len(raw)
+
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad_len = (8 - (len(header_bytes) % 8)) % 8
+    header_bytes += b" " * pad_len
+
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for chunk in chunks:
+            f.write(chunk)
+
+
+def write_synthetic_checkpoint(
+    model_dir: Path,
+    config: dict,
+    *,
+    sharded: bool = False,
+    seed: int = 42,
+    drop_keys: Optional[Iterable[str]] = None,
+    extra_tensors: Optional[Dict[str, np.ndarray]] = None,
+) -> Dict[str, np.ndarray]:
+    """Create a synthetic gemma4_unified checkpoint dir (single-file or sharded)."""
+    model_dir.mkdir(parents=True, exist_ok=True)
+    with open(model_dir / "config.json", "w") as f:
+        json.dump(config, f, indent=2)
+    gen_cfg = {
+        "bos_token_id": 2,
+        "do_sample": False,
+        "eos_token_id": config.get("eos_token_id", [1, 106, 50]),
+        "pad_token_id": 0,
+        "suppress_tokens": config.get("suppress_tokens", [258883, 258882]),
+    }
+    with open(model_dir / "generation_config.json", "w") as f:
+        json.dump(gen_cfg, f, indent=2)
+
+    rng = np.random.default_rng(seed)
+    shapes = expected_weight_shapes(config)
+    dropped = set(drop_keys or ())
+    tensors: Dict[str, np.ndarray] = {}
+    for name, shape in shapes.items():
+        if name in dropped:
+            continue
+        if name.endswith(".layer_scalar"):
+            tensors[name] = np.ones(shape, dtype=np.float32)
+        elif name.endswith("layernorm.weight") or name.endswith("norm.weight"):
+            tensors[name] = np.ones(shape, dtype=np.float32)
+        elif name.endswith(".bias"):
+            tensors[name] = np.zeros(shape, dtype=np.float32)
+        else:
+            tensors[name] = (rng.standard_normal(shape) * 0.02).astype(np.float32)
+
+    if extra_tensors:
+        tensors.update(extra_tensors)
+
+    if not sharded:
+        write_safetensors_file(model_dir / "model.safetensors", tensors)
+    else:
+        keys = sorted(tensors.keys())
+        mid = max(1, len(keys) // 2)
+        shard1 = {k: tensors[k] for k in keys[:mid]}
+        shard2 = {k: tensors[k] for k in keys[mid:]}
+        f1 = "model-00001-of-00002.safetensors"
+        f2 = "model-00002-of-00002.safetensors"
+        write_safetensors_file(model_dir / f1, shard1)
+        write_safetensors_file(model_dir / f2, shard2)
+        weight_map = {k: f1 for k in shard1}
+        weight_map.update({k: f2 for k in shard2})
+        index = {
+            "metadata": {"total_size": sum(t.nbytes for t in tensors.values())},
+            "weight_map": weight_map,
+        }
+        with open(model_dir / "model.safetensors.index.json", "w") as f:
+            json.dump(index, f, indent=2)
+
+    return tensors
+
+
+def assert_device_trace_no_cpu_fallback(
+    trace_text: str,
+    *,
+    expected_device: str = "metax",
+    required_ops: Sequence[str] = ("Embedding", "RmsNorm", "Gemm", "RotaryEmbedding", "Softmax"),
+) -> None:
+    """Validate INFINI_OPS_TRACE_CALLS=1 output has expected device calls and zero CPU fallback."""
+    lines = [line.strip() for line in trace_text.splitlines() if line.strip()]
+    device_pat = re.compile(rf"\b{re.escape(expected_device)}\b", re.IGNORECASE)
+    cpu_compute_pat = re.compile(
+        r"\b(cpu)\b.*\b(Gemm|RmsNorm|LayerNorm|RotaryEmbedding|Gelu|Softmax|Argmax)\b",
+        re.IGNORECASE,
+    )
+    for line in lines:
+        if cpu_compute_pat.search(line):
+            raise AssertionError(f"Forbidden operator-level CPU fallback detected: {line}")
+
+    for op_name in required_ops:
+        matched = any(
+            op_name.lower() in line.lower() and device_pat.search(line)
+            for line in lines
+        )
+        if not matched:
+            raise AssertionError(
+                f"Expected operator '{op_name}' on device '{expected_device}' was not found in trace"
+            )

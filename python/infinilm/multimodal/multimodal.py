@@ -7,6 +7,28 @@ from typing import List, Union
 from PIL import Image
 
 
+def _load_audio(audio_url):
+    if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
+        try:
+            _, encoded = audio_url.split(",", 1)
+        except ValueError as exc:
+            raise ValueError("Invalid data audio URL.") from exc
+
+        try:
+            audio_data = base64.b64decode(encoded, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Invalid base64 audio data.") from exc
+
+        audio_id = f"data:audio:{hashlib.sha256(audio_data).hexdigest()}"
+        return BytesIO(audio_data), audio_id
+
+    if isinstance(audio_url, str):
+        return audio_url, audio_url
+
+    audio_id = f"predecoded_audio:{id(audio_url)}"
+    return audio_url, audio_id
+
+
 def _load_image(image_url):
     if isinstance(image_url, str) and image_url.startswith("data:image/"):
         try:
@@ -75,8 +97,18 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     video_urls.append(
                         f"predecoded_video:{len(video_urls)}:{len(video)}"
                     )
-            else:  # TODO support audio
-                raise NotImplementedError("Only image/video input is supported for now")
+            elif item.get("type") == "audio_url":
+                audio_spec = item["audio_url"]
+                audio_source = (
+                    audio_spec["url"] if isinstance(audio_spec, dict) else audio_spec
+                )
+                audio, audio_id = _load_audio(audio_source)
+                audios.append(audio)
+                audio_urls.append(audio_id)
+            else:
+                raise NotImplementedError(
+                    f"Unsupported multimodal content type: {item.get('type')}"
+                )
 
     return {
         "images": images,

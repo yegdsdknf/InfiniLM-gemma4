@@ -233,6 +233,10 @@ inline void bind_infer_engine(py::module &m) {
                     "random_values",
                     "sampling_rows",
                     "nsa_owner_snapshot",
+                    "image_position_ids",
+                    "audio_features",
+                    "audio_bound",
+                    "audio_req_ids",
                 };
 
                 for (auto &item : kwargs) {
@@ -261,6 +265,22 @@ inline void bind_infer_engine(py::module &m) {
                     } else if (key == "sampling_rows") {
                         if (!item.second.is_none()) {
                             input.sampling_rows = py::cast<std::vector<std::tuple<float, float, int>>>(item.second);
+                        }
+                    } else if (key == "image_position_ids") {
+                        if (!item.second.is_none()) {
+                            input.image_position_ids = py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
+                        }
+                    } else if (key == "audio_features") {
+                        if (!item.second.is_none()) {
+                            input.audio_features = py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
+                        }
+                    } else if (key == "audio_bound") {
+                        if (!item.second.is_none()) {
+                            input.audio_bound = py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
+                        }
+                    } else if (key == "audio_req_ids") {
+                        if (!item.second.is_none()) {
+                            input.audio_req_ids = py::cast<std::vector<size_t>>(item.second);
                         }
                     }
                 }
@@ -307,7 +327,11 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("top_k", &InferEngine::Input::top_k)
         .def_readwrite("top_p", &InferEngine::Input::top_p)
         .def_readwrite("random_values", &InferEngine::Input::random_values)
-        .def_readwrite("sampling_rows", &InferEngine::Input::sampling_rows);
+        .def_readwrite("sampling_rows", &InferEngine::Input::sampling_rows)
+        .def_readwrite("image_position_ids", &InferEngine::Input::image_position_ids)
+        .def_readwrite("audio_features", &InferEngine::Input::audio_features)
+        .def_readwrite("audio_bound", &InferEngine::Input::audio_bound)
+        .def_readwrite("audio_req_ids", &InferEngine::Input::audio_req_ids);
 
     py::class_<InferEngine::Output>(infer_engine, "Output")
         .def_readwrite("output_ids", &InferEngine::Output::output_ids, "Sampled token IDs")
