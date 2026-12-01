@@ -16,6 +16,7 @@
 #include <base/triu.h>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -130,6 +131,102 @@ void Gemma4UnifiedRopeTable::rebuild_(infinilm::runtime::Runtime &runtime, size_
     capacity_ = new_capacity;
 }
 
+size_t Gemma4UnifiedQKParallelLinear::kv_replicas_(size_t num_kv_heads, int tp_size) {
+    const size_t tp = static_cast<size_t>(tp_size);
+    if (num_kv_heads % tp == 0) {
+        return 1;
+    }
+    if (tp % num_kv_heads == 0) {
+        return (tp + num_kv_heads - 1) / num_kv_heads;
+    }
+    throw std::invalid_argument("Gemma4UnifiedQKParallelLinear invalid KV head / tp_size configuration");
+}
+
+Gemma4UnifiedQKParallelLinear::Gemma4UnifiedQKParallelLinear(
+    infinilm::runtime::Runtime &runtime,
+    size_t hidden_size,
+    size_t head_dim,
+    size_t num_q_heads,
+    size_t num_kv_heads,
+    const std::string &q_name,
+    const std::string &k_name,
+    infinilm::layers::linear::RegisterParamFn register_fn,
+    std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
+    bool bias,
+    const infinilm::runtime::DataType &dtype,
+    const engine::distributed::RankInfo &rank_info)
+    : infinilm::nn::ColumnParallelLinear(
+          runtime,
+          hidden_size,
+          num_q_heads * head_dim + num_kv_heads * head_dim * kv_replicas_(num_kv_heads, rank_info.tp_size),
+          quantization ? quantization : std::make_shared<infinilm::quantization::NoneQuantization>(),
+          bias,
+          dtype,
+          rank_info.tp_rank,
+          rank_info.tp_size),
+      num_kv_heads_(num_kv_heads),
+      q_out_size_(num_q_heads * head_dim / tp_size_),
+      k_out_size_(kv_replicas_(num_kv_heads, rank_info.tp_size) * num_kv_heads * head_dim / tp_size_),
+      register_fn_(std::move(register_fn)) {
+    try {
+        split_infos_ = {
+            {q_name, 0, q_out_size_, 0},
+            {k_name, q_out_size_, k_out_size_, num_kv_heads_},
+        };
+        auto params = this->split_params(split_infos_, tp_rank_, tp_size_, num_kv_heads_);
+        for (auto &sp : params) {
+            register_fn_(sp.full_name, std::move(sp.param));
+        }
+    } catch (...) {
+        const auto failure = std::current_exception();
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        std::rethrow_exception(failure);
+    }
+}
+
+void Gemma4UnifiedQKParallelLinear::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime,
+    bool pre_transpose) {
+    runtime.assertOwnerThread();
+    if (runtime.device() != device_) {
+        throw std::invalid_argument("postload Runtime and Linear devices differ");
+    }
+    if (pre_transpose && runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
+        throw std::logic_error("dense pre_transpose requires inactive graph state");
+    }
+    auto old_parameters = local_weights_;
+    auto old_bound = bound_params_;
+    auto old_quant = quantization_;
+    std::vector<infinilm::quantization::SplitParam> params;
+    try {
+        BaseLinear::process_weights_after_loading(runtime, pre_transpose);
+        if (register_fn_ && !split_infos_.empty()) {
+            params = this->split_params(split_infos_, tp_rank_, tp_size_, num_kv_heads_);
+            for (auto &sp : params) {
+                register_fn_(sp.full_name, std::move(sp.param));
+            }
+        }
+    } catch (...) {
+        const auto failure = std::current_exception();
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        std::rethrow_exception(failure);
+    }
+}
+
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+Gemma4UnifiedQKParallelLinear::forward_split(
+    infinilm::runtime::Runtime &runtime,
+    infinilm::runtime::Tensor &input) {
+    auto output = this->forward(runtime, input);
+    auto q_out = output->narrow({{2, 0, q_out_size_}});
+    auto k_out = output->narrow({{2, q_out_size_, k_out_size_}});
+    return std::make_tuple(q_out, k_out);
+}
+
 Gemma4UnifiedAttention::Gemma4UnifiedAttention(
     infinilm::runtime::Runtime &runtime,
     const Gemma4UnifiedConfig &config,
@@ -169,25 +266,17 @@ Gemma4UnifiedAttention::Gemma4UnifiedAttention(
     auto quantization = raw_model_config->get_quantization_method();
 
     try {
-        q_proj_ = this->bind_child(
-            "q_proj",
-            std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-                runtime, hidden_size_, total_num_heads * head_dim_,
-                quantization, config.attention_bias, dtype, tp_rank, tp_size,
-                static_cast<int>(total_num_heads)));
-        k_proj_ = this->bind_child(
-            "k_proj",
-            std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-                runtime, hidden_size_, total_num_kv_heads * head_dim_,
-                quantization, config.attention_bias, dtype, tp_rank, tp_size,
-                static_cast<int>(total_num_kv_heads)));
-        if (!use_k_eq_v_) {
-            v_proj_ = this->bind_child(
-                "v_proj",
-                std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-                    runtime, hidden_size_, total_num_kv_heads * head_dim_,
-                    quantization, config.attention_bias, dtype, tp_rank, tp_size,
-                    static_cast<int>(total_num_kv_heads)));
+        auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) {
+            this->bind_weight(n, std::move(p));
+        };
+        if (use_k_eq_v_) {
+            qk_proj_ = std::make_shared<Gemma4UnifiedQKParallelLinear>(
+                runtime, hidden_size_, head_dim_, total_num_heads, total_num_kv_heads,
+                "q_proj", "k_proj", register_fn, quantization, config.attention_bias, dtype, rank_info);
+        } else {
+            qkv_proj_ = std::make_shared<infinilm::layers::linear::QKVParallelLinear>(
+                runtime, hidden_size_, head_dim_, total_num_heads, total_num_kv_heads,
+                "q_proj", "k_proj", "v_proj", register_fn, quantization, config.attention_bias, dtype, rank_info);
         }
         o_proj_ = this->bind_child(
             "o_proj",
@@ -332,10 +421,21 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
     const size_t seq_len = shape[1];
     const size_t total_tokens = batch_size * seq_len;
 
-    // 1. Project Q, K, (V or K==V on full layers).
-    auto q = q_proj_->forward(runtime, hidden_mutable);
-    auto k_raw = k_proj_->forward(runtime, hidden_mutable);
-    auto v_raw = use_k_eq_v_ ? k_raw : v_proj_->forward(runtime, hidden_mutable);
+    // 1. Fused QKV (sliding layers) or fused QK (full layers with attention_k_eq_v).
+    infinilm::runtime::Tensor q;
+    infinilm::runtime::Tensor k_raw;
+    infinilm::runtime::Tensor v_raw;
+    if (use_k_eq_v_) {
+        auto [q_split, k_split] = qk_proj_->forward_split(runtime, hidden_mutable);
+        q = std::move(q_split);
+        k_raw = std::move(k_split);
+        v_raw = k_raw;
+    } else {
+        auto [q_split, k_split, v_split] = qkv_proj_->forward_split(runtime, hidden_mutable);
+        q = std::move(q_split);
+        k_raw = std::move(k_split);
+        v_raw = std::move(v_split);
+    }
 
     // 2. Apply q_norm, k_norm (weighted) and v_norm (unweighted) on [B*S, heads, head_dim].
     auto q_normed = q_norm_->forward(
@@ -413,12 +513,10 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
                          ? kv_cache
                          : kv_cache->narrow({{1, physical_row, batch_size}});
 
-    auto q_perm = q_4d->permute({0, 2, 1, 3}); // [B, num_q, S, D]
-    auto k_perm = k_4d->permute({0, 2, 1, 3}); // [B, num_kv, S, D]
-    auto v_perm = v_4d->permute({0, 2, 1, 3}); // [B, num_kv, S, D]
-
     auto k_cache_all = cache_slice->narrow({{0, 0, 1}})->squeeze(0); // [B, num_kv, cache_len, D]
     auto v_cache_all = cache_slice->narrow({{0, 1, 1}})->squeeze(0); // [B, num_kv, cache_len, D]
+    auto k_perm = k_4d->permute({0, 2, 1, 3}); // [B, num_kv, S, D]
+    auto v_perm = v_4d->permute({0, 2, 1, 3}); // [B, num_kv, S, D]
     k_cache_all->narrow({{2, cache_pos, seq_len}})->copy_from(runtime, k_perm);
     v_cache_all->narrow({{2, cache_pos, seq_len}})->copy_from(runtime, v_perm);
 
@@ -432,11 +530,25 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
     auto v_active = v_cache_all->narrow({{2, kv_start, kv_len}}); // [B, num_kv, kv_len, D]
 
     // 6. GQA Q @ K^T with Gemma 4 scaling = 1.0f.
+    // Fast path: zero-copy strided batched GEMM over KV cache for batch_size == 1,
+    // and zero-copy Q reshape for decode (seq_len == 1).
     const size_t ngroup = num_attention_heads_ / num_key_value_heads_;
-    auto Q = q_perm->contiguous(runtime)->view({batch_size * num_key_value_heads_, ngroup * seq_len, head_dim_});
-    auto K = k_active->contiguous(runtime)->view({batch_size * num_key_value_heads_, kv_len, head_dim_});
-    auto V = v_active->contiguous(runtime)->view({batch_size * num_key_value_heads_, kv_len, head_dim_});
-    auto K_t = K->permute({0, 2, 1}); // [B * num_kv, D, kv_len]
+    infinilm::runtime::Tensor Q = (seq_len == 1)
+                                    ? q_4d->view({batch_size * num_key_value_heads_, ngroup, head_dim_})
+                                    : q_4d->permute({0, 2, 1, 3})
+                                          ->contiguous(runtime)
+                                          ->view({batch_size * num_key_value_heads_, ngroup * seq_len, head_dim_});
+
+    infinilm::runtime::Tensor K_t;
+    infinilm::runtime::Tensor V;
+    if (batch_size == 1) {
+        K_t = k_active->squeeze(0)->permute({0, 2, 1}); // [num_kv, D, kv_len], strides [cache_len*D, 1, D]
+        V = v_active->squeeze(0);                       // [num_kv, kv_len, D], strides [cache_len*D, D, 1]
+    } else {
+        auto K = k_active->contiguous(runtime)->view({batch_size * num_key_value_heads_, kv_len, head_dim_});
+        V = v_active->contiguous(runtime)->view({batch_size * num_key_value_heads_, kv_len, head_dim_});
+        K_t = K->permute({0, 2, 1});
+    }
 
     const auto dev = runtime.device().type();
     auto attn_scores = infinilm::runtime::Tensor::empty(
@@ -491,10 +603,12 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
         std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, attn_out);
     INFINILM_TRACE_OP(Gemm, attn_out);
 
-    auto merged = attn_out->view({batch_size, num_attention_heads_, seq_len, head_dim_})
-                      ->permute({0, 2, 1, 3})
-                      ->contiguous(runtime)
-                      ->view({batch_size, seq_len, num_attention_heads_ * head_dim_});
+    auto merged = (seq_len == 1)
+                    ? attn_out->view({batch_size, 1, num_attention_heads_ * head_dim_})
+                    : attn_out->view({batch_size, num_attention_heads_, seq_len, head_dim_})
+                          ->permute({0, 2, 1, 3})
+                          ->contiguous(runtime)
+                          ->view({batch_size, seq_len, num_attention_heads_ * head_dim_});
 
     return o_proj_->forward(runtime, merged);
 }

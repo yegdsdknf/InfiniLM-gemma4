@@ -24,16 +24,12 @@ Gemma4UnifiedMLP::Gemma4UnifiedMLP(
     const auto dtype = config.dtype;
     auto quantization = raw_model_config->get_quantization_method();
 
-    gate_proj_ = this->bind_child(
-        "gate_proj",
-        std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-            runtime, config.hidden_size, config.intermediate_size,
-            quantization, false, dtype, rank_info.tp_rank, rank_info.tp_size));
-    up_proj_ = this->bind_child(
-        "up_proj",
-        std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-            runtime, config.hidden_size, config.intermediate_size,
-            quantization, false, dtype, rank_info.tp_rank, rank_info.tp_size));
+    auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) {
+        this->bind_weight(n, std::move(p));
+    };
+    gate_up_proj_ = std::make_shared<infinilm::layers::linear::GateUpParallelLinear>(
+        runtime, config.hidden_size, config.intermediate_size,
+        "gate_proj", "up_proj", register_fn, quantization, false, dtype, rank_info);
     down_proj_ = this->bind_child(
         "down_proj",
         std::make_shared<infinilm::layers::linear::RowParallelLinear>(
@@ -46,8 +42,7 @@ infinilm::runtime::Tensor Gemma4UnifiedMLP::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states) const {
     auto x = hidden_states;
-    auto gate = gate_proj_->forward(runtime, x);
-    auto up = up_proj_->forward(runtime, x);
+    auto [gate, up] = gate_up_proj_->forward_split(runtime, x);
 
     const auto dev = runtime.device().type();
     auto activated = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
@@ -112,22 +107,23 @@ infinilm::runtime::Tensor Gemma4UnifiedDecoderLayer::forward(
     auto &runtime = forward_context.require_runtime();
     const auto dev = runtime.device().type();
 
-    // 1. Self-Attention sub-block: residual + post_attention_layernorm(self_attn(input_layernorm(x)))
+    // 1. Self-Attention sub-block: post_attention_layernorm(self_attn(input_layernorm(x)))
     auto attn_in = input_layernorm_->forward(runtime, hidden_states);
     auto attn_out = self_attn_->forward(position_ids, attn_in, forward_context);
     attn_out = post_attention_layernorm_->forward(runtime, attn_out);
-    infinilm::execution::submit<infini::ops::Add>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Add::DefaultConfig(dev), hidden_states, attn_out, attn_out);
-    INFINILM_TRACE_OP(Add, attn_out);
 
-    // 2. Feed-Forward sub-block: residual + post_feedforward_layernorm(mlp(pre_feedforward_layernorm(x)))
-    auto mlp_in = pre_feedforward_layernorm_->forward(runtime, attn_out);
-    auto mlp_out = mlp_->forward(runtime, mlp_in);
+    // 2. Fused residual add + pre_feedforward_layernorm (Slot 0 FusedAddRmsNorm):
+    //    residual = hidden_states + attn_out (in-place)
+    //    attn_out = pre_feedforward_layernorm(residual) (in-place -> mlp_in)
+    infinilm::runtime::Tensor residual = hidden_states;
+    pre_feedforward_layernorm_->forward_inplace(runtime, attn_out, residual);
+
+    // 3. Feed-Forward sub-block: residual + post_feedforward_layernorm(mlp(mlp_in))
+    auto mlp_out = mlp_->forward(runtime, attn_out);
     mlp_out = post_feedforward_layernorm_->forward(runtime, mlp_out);
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Add::DefaultConfig(dev), attn_out, mlp_out, mlp_out);
+        infini::ops::Add::DefaultConfig(dev), residual, mlp_out, mlp_out);
     INFINILM_TRACE_OP(Add, mlp_out);
 
     // 3. Per-layer scalar modulation: hidden_states *= layer_scalar

@@ -4,6 +4,7 @@
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../../layers/embedding/embedding.hpp"
+#include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
@@ -19,6 +20,14 @@ namespace infinilm::models::gemma4_unified {
 
 class Gemma4UnifiedMLP : public infinilm::weights::ModelWeights {
 public:
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = ModelWeights::loading_children();
+        if (gate_up_proj_) {
+            result.push_back(gate_up_proj_);
+        }
+        return result;
+    }
+
     Gemma4UnifiedMLP(infinilm::runtime::Runtime &runtime,
                      const Gemma4UnifiedConfig &config,
                      const std::shared_ptr<infinilm::config::ModelConfig> &raw_model_config,
@@ -29,8 +38,7 @@ public:
 
 private:
     std::string gelu_approximate_{"tanh"};
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> gate_proj_;
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> up_proj_;
+    std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> down_proj_;
 };
 

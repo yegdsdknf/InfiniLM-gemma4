@@ -3,6 +3,7 @@
 #include "../../backends/attention_backends.hpp"
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../global_state/forward_context.hpp"
+#include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
@@ -12,8 +13,43 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <tuple>
+#include <vector>
 
 namespace infinilm::models::gemma4_unified {
+
+// Fused Q+K column-parallel linear for Gemma 4 full-attention layers (attention_k_eq_v=true),
+// preserving exact HF checkpoint keys ("q_proj.weight", "k_proj.weight") with zero extra VRAM.
+class Gemma4UnifiedQKParallelLinear : public infinilm::nn::ColumnParallelLinear {
+public:
+    Gemma4UnifiedQKParallelLinear(
+        infinilm::runtime::Runtime &runtime,
+        size_t hidden_size,
+        size_t head_dim,
+        size_t num_q_heads,
+        size_t num_kv_heads,
+        const std::string &q_name,
+        const std::string &k_name,
+        infinilm::layers::linear::RegisterParamFn register_fn,
+        std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
+        bool bias,
+        const infinilm::runtime::DataType &dtype,
+        const engine::distributed::RankInfo &rank_info);
+
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
+    std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+    forward_split(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input);
+
+private:
+    static size_t kv_replicas_(size_t num_kv_heads, int tp_size);
+
+    size_t num_kv_heads_{0};
+    size_t q_out_size_{0};
+    size_t k_out_size_{0};
+    infinilm::layers::linear::RegisterParamFn register_fn_;
+    std::vector<infinilm::quantization::SplitInfo> split_infos_;
+};
 
 // FP32 cos/sin cache table supporting both standard RoPE (sliding layers)
 // and Gemma 4 proportional RoPE (full layers: inv_freq denominator = head_dim,
@@ -52,6 +88,17 @@ public:
                            backends::AttentionBackend attention_backend,
                            std::shared_ptr<Gemma4UnifiedRopeTable> rope_table);
 
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = ModelWeights::loading_children();
+        if (qkv_proj_) {
+            result.push_back(qkv_proj_);
+        }
+        if (qk_proj_) {
+            result.push_back(qk_proj_);
+        }
+        return result;
+    }
+
     infinilm::runtime::Tensor forward(
         const infinilm::runtime::Tensor &position_ids,
         const infinilm::runtime::Tensor &hidden_states,
@@ -89,9 +136,8 @@ private:
     std::string use_bidirectional_attention_{"vision"};
     backends::AttentionBackend attention_backend_{backends::AttentionBackend::STATIC_ATTN};
 
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> k_proj_;
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> v_proj_;
+    std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;
+    std::shared_ptr<Gemma4UnifiedQKParallelLinear> qk_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> o_proj_;
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;
     std::shared_ptr<infinilm::layers::RMSNorm> k_norm_;
