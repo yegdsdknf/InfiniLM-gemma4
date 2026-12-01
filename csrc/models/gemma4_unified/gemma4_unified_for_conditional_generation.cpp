@@ -75,9 +75,14 @@ Gemma4UnifiedModel::Gemma4UnifiedModel(
                 runtime, config_, raw_model_config, rank_info, attention_backend));
 
         if (config_.vision.enabled) {
+            vision_embedder_ = this->bind_child(
+                "vision_embedder",
+                std::make_shared<Gemma4UnifiedImageProjection>(runtime, config_));
             embed_vision_ = this->bind_child(
                 "embed_vision",
-                std::make_shared<Gemma4UnifiedImageProjection>(runtime, config_));
+                std::make_shared<Gemma4UnifiedMultimodalEmbedder>(
+                    runtime, config_.vision.output_proj_dims, config_.hidden_size,
+                    config_.vision.rms_norm_eps, config_.dtype));
         }
 
         if (config_.audio.enabled) {
@@ -117,7 +122,7 @@ void Gemma4UnifiedModel::inject_multimodal_embeddings_(
 
     // 1. Inject encoder-free image projections and populate visual_token_ranges for sliding layers.
     if (has_images) {
-        if (!embed_vision_) {
+        if (!vision_embedder_ || !embed_vision_) {
             throw std::runtime_error("Gemma4UnifiedModel received pixel_values but vision_config is disabled");
         }
         const auto &pixels = *input.pixel_values;
@@ -150,8 +155,9 @@ void Gemma4UnifiedModel::inject_multimodal_embeddings_(
                 throw std::invalid_argument("Gemma4UnifiedModel image_bound exceeds sequence length");
             }
 
-            auto vision_embeds = embed_vision_->forward(
+            auto patch_embeds = vision_embedder_->forward(
                 runtime, pixels[i], input.image_position_ids->at(i));
+            auto vision_embeds = embed_vision_->forward(runtime, patch_embeds);
             if (vision_embeds->size(0) != span_len) {
                 throw std::invalid_argument(
                     "Gemma4UnifiedModel image placeholder span length (" + std::to_string(span_len)

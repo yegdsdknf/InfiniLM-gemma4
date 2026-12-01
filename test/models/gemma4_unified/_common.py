@@ -264,16 +264,20 @@ def expected_weight_shapes(config: dict) -> Dict[str, Tuple[int, ...]]:
     if vc:
         patch_dim = vc["model_patch_size"] ** 2 * 3
         mm_dim = vc["mm_embed_dim"]
-        shapes["model.embed_vision.patch_ln1.weight"] = (patch_dim,)
-        shapes["model.embed_vision.patch_ln1.bias"] = (patch_dim,)
-        shapes["model.embed_vision.patch_dense.weight"] = (mm_dim, patch_dim)
-        shapes["model.embed_vision.patch_dense.bias"] = (mm_dim,)
-        shapes["model.embed_vision.patch_ln2.weight"] = (mm_dim,)
-        shapes["model.embed_vision.patch_ln2.bias"] = (mm_dim,)
-        shapes["model.embed_vision.pos_embedding"] = (vc["mm_posemb_size"], 2, mm_dim)
-        shapes["model.embed_vision.pos_norm.weight"] = (mm_dim,)
-        shapes["model.embed_vision.pos_norm.bias"] = (mm_dim,)
-        shapes["model.embed_vision.multimodal_embedder.embedding_projection.weight"] = (
+        shapes["model.vision_embedder.patch_ln1.weight"] = (patch_dim,)
+        shapes["model.vision_embedder.patch_ln1.bias"] = (patch_dim,)
+        shapes["model.vision_embedder.patch_dense.weight"] = (mm_dim, patch_dim)
+        shapes["model.vision_embedder.patch_dense.bias"] = (mm_dim,)
+        shapes["model.vision_embedder.patch_ln2.weight"] = (mm_dim,)
+        shapes["model.vision_embedder.patch_ln2.bias"] = (mm_dim,)
+        shapes["model.vision_embedder.pos_embedding"] = (
+            vc["mm_posemb_size"],
+            2,
+            mm_dim,
+        )
+        shapes["model.vision_embedder.pos_norm.weight"] = (mm_dim,)
+        shapes["model.vision_embedder.pos_norm.bias"] = (mm_dim,)
+        shapes["model.embed_vision.embedding_projection.weight"] = (
             hidden,
             vc["output_proj_dims"],
         )

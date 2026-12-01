@@ -41,6 +41,9 @@ infinilm::runtime::Tensor Gemma4UnifiedMultimodalEmbedder::forward(
     if (!features || features->ndim() < 2 || features->shape().back() != input_dim_) {
         throw std::invalid_argument("Gemma4UnifiedMultimodalEmbedder feature shape mismatch");
     }
+    if (features->size(0) == 0) {
+        return infinilm::runtime::Tensor::empty(runtime, {0, embedding_projection_->out_features()}, dtype_);
+    }
 
     infinilm::runtime::Tensor x = features;
     if (x->dtype() != dtype_) {
@@ -91,11 +94,6 @@ Gemma4UnifiedImageProjection::Gemma4UnifiedImageProjection(
         "pos_norm",
         std::make_shared<infinilm::layers::LayerNorm>(
             runtime, mm_embed_dim_, config.vision.layer_norm_eps, dtype_));
-    multimodal_embedder_ = this->bind_child(
-        "multimodal_embedder",
-        std::make_shared<Gemma4UnifiedMultimodalEmbedder>(
-            runtime, config.vision.output_proj_dims, config.hidden_size,
-            config.vision.rms_norm_eps, dtype_));
 }
 
 void Gemma4UnifiedImageProjection::materialize_pos_tables_(infinilm::runtime::Runtime &runtime) const {
@@ -181,11 +179,8 @@ infinilm::runtime::Tensor Gemma4UnifiedImageProjection::forward(
         infini::ops::Add::DefaultConfig(dev), h, pos_y, h);
     INFINILM_TRACE_OP(Add, h);
 
-    // Step 5: pos_norm
-    h = pos_norm_->forward(runtime, h);
-
-    // Steps 6-7: multimodal_embedder (unweighted RMSNorm -> bias-free Linear)
-    return multimodal_embedder_->forward(runtime, h);
+    // Step 5: pos_norm (steps 6-7 run in model.embed_vision)
+    return pos_norm_->forward(runtime, h);
 }
 
 } // namespace infinilm::models::gemma4_unified

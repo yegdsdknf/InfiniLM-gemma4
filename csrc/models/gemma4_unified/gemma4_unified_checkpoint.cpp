@@ -55,17 +55,17 @@ std::unordered_map<std::string, CheckpointTensorSpec> expected_checkpoint_specs(
     if (config.vision.enabled) {
         const size_t patch_dim = config.vision.raw_patch_dim();
         const size_t mm_dim = config.vision.mm_embed_dim;
-        specs.emplace("model.embed_vision.patch_ln1.weight", CheckpointTensorSpec{{patch_dim}, true});
-        specs.emplace("model.embed_vision.patch_ln1.bias", CheckpointTensorSpec{{patch_dim}, true});
-        specs.emplace("model.embed_vision.patch_dense.weight", CheckpointTensorSpec{{mm_dim, patch_dim}, true});
-        specs.emplace("model.embed_vision.patch_dense.bias", CheckpointTensorSpec{{mm_dim}, true});
-        specs.emplace("model.embed_vision.patch_ln2.weight", CheckpointTensorSpec{{mm_dim}, true});
-        specs.emplace("model.embed_vision.patch_ln2.bias", CheckpointTensorSpec{{mm_dim}, true});
-        specs.emplace("model.embed_vision.pos_embedding",
+        specs.emplace("model.vision_embedder.patch_ln1.weight", CheckpointTensorSpec{{patch_dim}, true});
+        specs.emplace("model.vision_embedder.patch_ln1.bias", CheckpointTensorSpec{{patch_dim}, true});
+        specs.emplace("model.vision_embedder.patch_dense.weight", CheckpointTensorSpec{{mm_dim, patch_dim}, true});
+        specs.emplace("model.vision_embedder.patch_dense.bias", CheckpointTensorSpec{{mm_dim}, true});
+        specs.emplace("model.vision_embedder.patch_ln2.weight", CheckpointTensorSpec{{mm_dim}, true});
+        specs.emplace("model.vision_embedder.patch_ln2.bias", CheckpointTensorSpec{{mm_dim}, true});
+        specs.emplace("model.vision_embedder.pos_embedding",
                       CheckpointTensorSpec{{config.vision.mm_posemb_size, 2, mm_dim}, true});
-        specs.emplace("model.embed_vision.pos_norm.weight", CheckpointTensorSpec{{mm_dim}, true});
-        specs.emplace("model.embed_vision.pos_norm.bias", CheckpointTensorSpec{{mm_dim}, true});
-        specs.emplace("model.embed_vision.multimodal_embedder.embedding_projection.weight",
+        specs.emplace("model.vision_embedder.pos_norm.weight", CheckpointTensorSpec{{mm_dim}, true});
+        specs.emplace("model.vision_embedder.pos_norm.bias", CheckpointTensorSpec{{mm_dim}, true});
+        specs.emplace("model.embed_vision.embedding_projection.weight",
                       CheckpointTensorSpec{{config.hidden_size, config.vision.output_proj_dims}, true});
     }
 

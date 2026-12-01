@@ -37,7 +37,8 @@ private:
 
     Gemma4UnifiedConfig config_;
     std::shared_ptr<Gemma4UnifiedTextModel> language_model_;
-    std::shared_ptr<Gemma4UnifiedImageProjection> embed_vision_;
+    std::shared_ptr<Gemma4UnifiedImageProjection> vision_embedder_;
+    std::shared_ptr<Gemma4UnifiedMultimodalEmbedder> embed_vision_;
     std::shared_ptr<Gemma4UnifiedAudioProjection> embed_audio_;
 };
 

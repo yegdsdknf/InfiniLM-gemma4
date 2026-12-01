@@ -30,9 +30,11 @@ private:
     infinilm::runtime::Tensor pre_norm_ones_;
 };
 
-// Encoder-free 7-step vision projection:
+// Encoder-free vision patch embedder (steps 1-5 under model.vision_embedder.*):
 // raw_patches [N, 6912] -> patch_ln1 -> patch_dense -> patch_ln2
-// -> + factorized 2D pos_embedding(x, y) -> pos_norm -> multimodal_embedder (RMSNorm -> Linear)
+// -> + factorized 2D pos_embedding(x, y) -> pos_norm -> [N, mm_embed_dim].
+// Steps 6-7 (unweighted RMSNorm -> bias-free Linear) live in Gemma4UnifiedMultimodalEmbedder
+// bound under model.embed_vision.*.
 class Gemma4UnifiedImageProjection : public infinilm::weights::ModelWeights {
 public:
     Gemma4UnifiedImageProjection(infinilm::runtime::Runtime &runtime,
@@ -60,7 +62,6 @@ private:
     std::shared_ptr<infinilm::layers::LayerNorm> patch_ln2_;
     infinilm::weights::Weight pos_embedding_;
     std::shared_ptr<infinilm::layers::LayerNorm> pos_norm_;
-    std::shared_ptr<Gemma4UnifiedMultimodalEmbedder> multimodal_embedder_;
 
     // Contiguous [mm_posemb_size, mm_embed_dim] tables split along axis 1 for Slot 0 Embedding lookup.
     mutable infinilm::runtime::Tensor pos_x_table_;
