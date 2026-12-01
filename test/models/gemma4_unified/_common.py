@@ -385,9 +385,7 @@ def write_synthetic_checkpoint(
         tensors.update(extra_tensors)
 
     target_dtype = str(
-        config.get("text_config", {}).get("dtype")
-        or config.get("dtype")
-        or "float32"
+        config.get("text_config", {}).get("dtype") or config.get("dtype") or "float32"
     ).lower()
     as_bf16 = target_dtype in ("bfloat16", "bf16")
     if target_dtype in ("float16", "fp16"):
@@ -423,6 +421,27 @@ def write_synthetic_checkpoint(
     return tensors
 
 
+def parse_infini_ops_trace_records(trace_text: str) -> List[Dict[str, object]]:
+    """Parse structured `[INFINI_OPS_TRACE_CALLS] {...}` JSON records from logs."""
+    records: List[Dict[str, object]] = []
+    marker = "[INFINI_OPS_TRACE_CALLS]"
+    for raw_line in trace_text.splitlines():
+        line = raw_line.strip()
+        if marker not in line:
+            continue
+        brace_idx = line.find("{", line.find(marker))
+        if brace_idx == -1:
+            continue
+        payload = line[brace_idx:]
+        try:
+            obj = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and "operator_name" in obj and "device_type" in obj:
+            records.append(obj)
+    return records
+
+
 def assert_device_trace_no_cpu_fallback(
     trace_text: str,
     *,
@@ -434,26 +453,59 @@ def assert_device_trace_no_cpu_fallback(
         "RotaryEmbedding",
         "Softmax",
     ),
-) -> None:
-    """Validate INFINI_OPS_TRACE_CALLS=1 output has expected device calls and zero CPU fallback."""
-    lines = [line.strip() for line in trace_text.splitlines() if line.strip()]
-    device_pat = re.compile(rf"\b{re.escape(expected_device)}\b", re.IGNORECASE)
-    cpu_compute_pat = re.compile(
-        r"\b(cpu)\b.*\b(Gemm|RmsNorm|LayerNorm|RotaryEmbedding|Gelu|Softmax|Argmax)\b",
+) -> List[Tuple[str, str]]:
+    """Validate INFINI_OPS_TRACE_CALLS=1 output via structured JSON parsing.
+
+    Enforces:
+      1. At least one valid `[INFINI_OPS_TRACE_CALLS]` provider record is present.
+      2. Zero records execute on `device_type == "cpu"` (for ANY operator), and no
+         legacy/plain-text CPU operator fallback lines appear either.
+      3. Every operator in `required_ops` appears at least once on `expected_device`.
+
+    Returns sorted deduplicated `(operator_name, device_type)` pairs.
+    """
+    records = parse_infini_ops_trace_records(trace_text)
+    if not records:
+        raise AssertionError(
+            "No valid [INFINI_OPS_TRACE_CALLS] JSON provider records found in trace"
+        )
+
+    expected_lower = expected_device.lower()
+    seen_pairs: set[Tuple[str, str]] = set()
+    ops_on_expected: set[str] = set()
+
+    for rec in records:
+        op_name = str(rec.get("operator_name", "")).strip()
+        dev_type = str(rec.get("device_type", "")).strip()
+        if not op_name or not dev_type:
+            continue
+        seen_pairs.add((op_name, dev_type))
+        if dev_type.lower() == "cpu":
+            raise AssertionError(
+                f"Forbidden operator-level CPU fallback detected in JSON trace: {rec}"
+            )
+        if dev_type.lower() == expected_lower:
+            ops_on_expected.add(op_name.lower())
+
+    # Secondary defense for non-JSON / legacy plain-text operator trace lines.
+    legacy_cpu_pat = re.compile(
+        r"(device(?:_type)?\s*[:=]\s*['\"]?cpu['\"]?|\bcpu\b.*\b(?:Gemm|RmsNorm|LayerNorm|RotaryEmbedding|Gelu|Softmax|Sigmoid|Argmax|Add|Mul|Fill|Triu|Tril|Embedding|FusedAddRmsNorm)\b)",
         re.IGNORECASE,
     )
-    for line in lines:
-        if cpu_compute_pat.search(line):
+    for raw_line in trace_text.splitlines():
+        line = raw_line.strip()
+        if not line or "[INFINI_OPS_TRACE_CALLS]" in line:
+            continue
+        if legacy_cpu_pat.search(line):
             raise AssertionError(
-                f"Forbidden operator-level CPU fallback detected: {line}"
+                f"Forbidden operator-level CPU fallback detected in log line: {line}"
             )
 
     for op_name in required_ops:
-        matched = any(
-            op_name.lower() in line.lower() and device_pat.search(line)
-            for line in lines
-        )
-        if not matched:
+        if op_name.lower() not in ops_on_expected:
             raise AssertionError(
-                f"Expected operator '{op_name}' on device '{expected_device}' was not found in trace"
+                f"Expected operator '{op_name}' on device '{expected_device}' was not found in trace; "
+                f"observed ops on '{expected_device}': {sorted(ops_on_expected)}"
             )
+
+    return sorted(seen_pairs)

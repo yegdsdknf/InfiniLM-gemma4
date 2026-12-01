@@ -321,6 +321,207 @@ def assemble_multimodal_spans(
     return result
 
 
+def normalize_gemma4_chat_messages(conversation: Any) -> Any:
+    """Normalize OpenAI-style multimodal content entries for Gemma 4 Jinja templates.
+
+    Official google/gemma-4-12B-it chat_template.jinja expects `type="image"` and
+    `type="audio"` placeholders, while OpenAI / InfiniLM APIs may send `image_url`,
+    `audio_url`, or `input_audio`. Returns a non-mutating normalized copy.
+    """
+    if not isinstance(conversation, list):
+        return conversation
+
+    normalized = []
+    for msg in conversation:
+        if not isinstance(msg, dict):
+            normalized.append(msg)
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            normalized.append(msg)
+            continue
+        new_items = []
+        for item in content:
+            if not isinstance(item, dict):
+                new_items.append(item)
+                continue
+            item_type = item.get("type")
+            if item_type == "image_url":
+                new_items.append({"type": "image"})
+            elif item_type in ("audio_url", "input_audio"):
+                new_items.append({"type": "audio"})
+            else:
+                new_items.append(item)
+        new_msg = dict(msg)
+        new_msg["content"] = new_items
+        normalized.append(new_msg)
+    return normalized
+
+
+def _slice_sequence_value(value: Any, valid_mask: np.ndarray) -> Any:
+    """Slice a 1D or [1, S] sequence tensor/array/list along the token axis."""
+    if isinstance(value, np.ndarray):
+        if value.ndim == 1:
+            return np.ascontiguousarray(value[valid_mask])
+        if value.ndim == 2 and value.shape[0] == 1:
+            return np.ascontiguousarray(value[:, valid_mask])
+        return value
+    if hasattr(value, "ndim") and hasattr(value, "device") and hasattr(value, "to"):
+        # torch.Tensor
+        import torch
+
+        t_mask = torch.as_tensor(valid_mask, dtype=torch.bool, device=value.device)
+        if value.ndim == 1:
+            return value[t_mask].contiguous()
+        if value.ndim == 2 and value.shape[0] == 1:
+            return value[:, t_mask].contiguous()
+        return value
+    if isinstance(value, list):
+        if value and isinstance(value[0], list) and len(value) == 1:
+            return [[tok for tok, keep in zip(value[0], valid_mask) if keep]]
+        return [tok for tok, keep in zip(value, valid_mask) if keep]
+    return value
+
+
+def compact_single_request_padding(processed_inputs: dict) -> dict:
+    """Strip left/right PAD tokens from single-request processor outputs via attention_mask.
+
+    Must run before InferenceRequest construction so prompt_length, prefix-cache hashing,
+    media placeholder spans, position_ids, and decode total lengths all see only valid tokens.
+    Raises ValueError if attention_mask has zero valid tokens.
+    """
+    if not isinstance(processed_inputs, dict) or "input_ids" not in processed_inputs:
+        return processed_inputs
+    if (
+        "attention_mask" not in processed_inputs
+        or processed_inputs["attention_mask"] is None
+    ):
+        return processed_inputs
+
+    input_ids_np = _to_numpy(processed_inputs["input_ids"])
+    mask_np = _to_numpy(processed_inputs["attention_mask"])
+    if input_ids_np.ndim == 2 and input_ids_np.shape[0] != 1:
+        return processed_inputs
+    if mask_np.ndim == 2:
+        if mask_np.shape[0] != 1:
+            return processed_inputs
+        valid_mask = mask_np[0].astype(bool)
+    elif mask_np.ndim == 1:
+        valid_mask = mask_np.astype(bool)
+    else:
+        raise ValueError(
+            f"gemma4_unified expected 1D or 2D attention_mask, got shape {mask_np.shape}"
+        )
+
+    seq_len = input_ids_np.shape[-1]
+    if valid_mask.shape[0] != seq_len:
+        raise ValueError(
+            f"gemma4_unified attention_mask length ({valid_mask.shape[0]}) "
+            f"does not match input_ids length ({seq_len})"
+        )
+    if not np.any(valid_mask):
+        raise ValueError("gemma4_unified attention_mask contains zero valid tokens")
+    if np.all(valid_mask):
+        return processed_inputs
+
+    compacted = dict(processed_inputs)
+    for seq_key in ("input_ids", "attention_mask", "mm_token_type_ids"):
+        if seq_key in compacted and compacted[seq_key] is not None:
+            compacted[seq_key] = _slice_sequence_value(compacted[seq_key], valid_mask)
+    return compacted
+
+
+def slice_multimodal_spans_for_prefix(
+    spans: dict,
+    *,
+    prefix_hit_len: int,
+    compute_len: int,
+) -> dict:
+    """Align assembled multimodal spans to a prefill suffix slice [prefix_hit_len, prefix_hit_len + compute_len).
+
+    - Spans strictly before prefix_hit_len are already resident in KV cache and skipped.
+    - Spans strictly at or after prefix_hit_len have their local bounds shifted by -prefix_hit_len,
+      while visual_token_ranges stay in global sequence coordinates for sliding attention masks.
+    - Spans split across prefix_hit_len raise ValueError explicitly.
+    """
+    if prefix_hit_len < 0:
+        raise ValueError(f"prefix_hit_len must be nonnegative, got {prefix_hit_len}")
+    if prefix_hit_len == 0:
+        return spans
+
+    sliced: dict = {}
+    if "pixel_values" in spans:
+        kept_pixels = []
+        kept_pos = []
+        kept_bounds = []
+        kept_req_ids = []
+        global_visual_ranges: List[int] = []
+        for pv, pos, bound, rid in zip(
+            spans["pixel_values"],
+            spans["image_position_ids"],
+            spans["image_bound"],
+            spans["image_req_ids"],
+        ):
+            start, end = int(bound[0]), int(bound[1])
+            if end <= prefix_hit_len:
+                continue
+            if start < prefix_hit_len < end:
+                raise ValueError(
+                    f"gemma4_unified prefix_hit_len ({prefix_hit_len}) splits image span [{start}, {end})"
+                )
+            local_start = start - prefix_hit_len
+            local_end = end - prefix_hit_len
+            if local_end > compute_len:
+                raise ValueError(
+                    f"gemma4_unified shifted image span [{local_start}, {local_end}) "
+                    f"exceeds compute_len ({compute_len})"
+                )
+            kept_pixels.append(pv)
+            kept_pos.append(pos)
+            kept_bounds.append(np.array([local_start, local_end], dtype=np.int64))
+            kept_req_ids.append(rid)
+            global_visual_ranges.extend([start, end])
+        if kept_pixels:
+            sliced["pixel_values"] = kept_pixels
+            sliced["image_position_ids"] = kept_pos
+            sliced["image_bound"] = kept_bounds
+            sliced["image_req_ids"] = kept_req_ids
+            sliced["visual_token_ranges"] = global_visual_ranges
+
+    if "audio_features" in spans:
+        kept_audios = []
+        kept_bounds = []
+        kept_req_ids = []
+        for aud, bound, rid in zip(
+            spans["audio_features"],
+            spans["audio_bound"],
+            spans["audio_req_ids"],
+        ):
+            start, end = int(bound[0]), int(bound[1])
+            if end <= prefix_hit_len:
+                continue
+            if start < prefix_hit_len < end:
+                raise ValueError(
+                    f"gemma4_unified prefix_hit_len ({prefix_hit_len}) splits audio span [{start}, {end})"
+                )
+            local_start = start - prefix_hit_len
+            local_end = end - prefix_hit_len
+            if local_end > compute_len:
+                raise ValueError(
+                    f"gemma4_unified shifted audio span [{local_start}, {local_end}) "
+                    f"exceeds compute_len ({compute_len})"
+                )
+            kept_audios.append(aud)
+            kept_bounds.append(np.array([local_start, local_end], dtype=np.int64))
+            kept_req_ids.append(rid)
+        if kept_audios:
+            sliced["audio_features"] = kept_audios
+            sliced["audio_bound"] = kept_bounds
+            sliced["audio_req_ids"] = kept_req_ids
+
+    return sliced
+
+
 class Gemma4UnifiedProcessor(InfinilmProcessor):
     """Unified encoder-free processor for google/gemma-4-12B-it (gemma4_unified)."""
 
@@ -367,8 +568,12 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
         if videos:
             raise NotImplementedError("gemma4_unified video input is not yet enabled")
 
+        call_kwargs = dict(kwargs)
+        call_kwargs.pop("chat_messages", None)
+
         if not images and not audios:
-            return self.tokenizer(prompt, return_tensors=return_tensors, **kwargs)
+            out = self.tokenizer(prompt, return_tensors=return_tensors, **call_kwargs)
+            return compact_single_request_padding(dict(out))
 
         if self.processor is None:
             raise RuntimeError(
@@ -376,18 +581,18 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
                 "Gemma4UnifiedProcessor (transformers >= 5.10.0)"
             )
 
-        call_kwargs = dict(kwargs)
-        if images is not None:
+        if images:
             call_kwargs["images"] = images
-        if audios is not None:
+        if audios:
             call_kwargs["audio"] = [
                 _load_audio_waveform(a, target_sr=16000) for a in audios
             ]
-        return self.processor(
+        out = self.processor(
             text=prompt,
             return_tensors=return_tensors or "pt",
             **call_kwargs,
         )
+        return compact_single_request_padding(dict(out))
 
     @override
     def apply_chat_template(
@@ -398,8 +603,9 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
         **kwargs,
     ):
         target = self.processor if self.processor is not None else self.tokenizer
+        normalized_conversation = normalize_gemma4_chat_messages(conversation)
         return target.apply_chat_template(
-            conversation=conversation,
+            conversation=normalized_conversation,
             add_generation_prompt=add_generation_prompt,
             tokenize=tokenize,
             **kwargs,
@@ -418,7 +624,9 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
                 torch.from_numpy(arr_f32).to(torch.bfloat16).contiguous()
             )
         if norm in ("float16", "fp16", "half"):
-            return infinicore.from_numpy(np.ascontiguousarray(arr_f32, dtype=np.float16))
+            return infinicore.from_numpy(
+                np.ascontiguousarray(arr_f32, dtype=np.float16)
+            )
         return infinicore.from_numpy(arr_f32)
 
     def prepare_infer_inputs(
@@ -427,15 +635,15 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
         *,
         req_id: int = 0,
         dtype: Optional[str] = None,
+        prefix_hit_len: int = 0,
     ) -> dict:
         """Convert HF Gemma4UnifiedProcessor output dict into InferEngine kwargs."""
         from .. import _core as infinicore
 
         target_dtype = dtype or self.model_dtype_name
+        compacted = compact_single_request_padding(processed_inputs)
 
-        input_ids_np = _to_numpy(processed_inputs["input_ids"]).astype(
-            np.int64, copy=False
-        )
+        input_ids_np = _to_numpy(compacted["input_ids"]).astype(np.int64, copy=False)
         if input_ids_np.ndim == 1:
             input_ids_np = input_ids_np[np.newaxis, :]
         if input_ids_np.shape[0] != 1:
@@ -444,34 +652,38 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
             )
 
         token_list = input_ids_np[0].tolist()
-        if "attention_mask" in processed_inputs:
-            pos_np = compute_effective_position_ids(
-                _to_numpy(processed_inputs["attention_mask"])
+        total_len = len(token_list)
+        if prefix_hit_len < 0 or prefix_hit_len >= total_len:
+            raise ValueError(
+                f"gemma4_unified invalid prefix_hit_len ({prefix_hit_len}) "
+                f"for sequence length ({total_len})"
             )
-            if pos_np.ndim == 1:
-                pos_np = pos_np[np.newaxis, :]
-        else:
-            pos_np = np.arange(len(token_list), dtype=np.int64)[np.newaxis, :]
+        compute_len = total_len - prefix_hit_len
+        sliced_ids_np = np.ascontiguousarray(input_ids_np[:, prefix_hit_len:])
+        pos_np = np.arange(prefix_hit_len, total_len, dtype=np.int64)[np.newaxis, :]
 
         spans = assemble_multimodal_spans(
             token_list,
             image_token_id=self.image_token_id,
             audio_token_id=self.audio_token_id,
-            pixel_values=processed_inputs.get("pixel_values"),
-            pixel_position_ids=processed_inputs.get(
-                "pixel_position_ids", processed_inputs.get("image_position_ids")
+            pixel_values=compacted.get("pixel_values"),
+            pixel_position_ids=compacted.get(
+                "pixel_position_ids", compacted.get("image_position_ids")
             ),
-            input_features=processed_inputs.get(
-                "input_features", processed_inputs.get("audio_features")
+            input_features=compacted.get(
+                "input_features", compacted.get("audio_features")
             ),
-            input_features_mask=processed_inputs.get("input_features_mask"),
+            input_features_mask=compacted.get("input_features_mask"),
             raw_patch_dim=self.raw_patch_dim,
             audio_frame_dim=self.audio_frame_dim,
             req_id=req_id,
         )
+        spans = slice_multimodal_spans_for_prefix(
+            spans, prefix_hit_len=prefix_hit_len, compute_len=compute_len
+        )
 
         engine_kwargs: dict = {
-            "input_ids": infinicore.from_numpy(np.ascontiguousarray(input_ids_np)),
+            "input_ids": infinicore.from_numpy(sliced_ids_np),
             "position_ids": infinicore.from_numpy(np.ascontiguousarray(pos_np)),
         }
         if "pixel_values" in spans:
@@ -519,23 +731,32 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
             )
 
         req = scheduler_output.scheduled_requests[0]
-        num_cached = req.num_local_cached_tokens
         mm_kwargs: dict = {}
 
         if scheduler_output.is_prefill:
             req_tokens = req.get_input_tokens()
-            tokens_to_compute = req_tokens[num_cached:]
-            seq_len = len(req_tokens)
+            prefix_hit_len = int(getattr(scheduler_output, "prefix_hit_len", 0))
+            tokens_to_compute = req_tokens[prefix_hit_len:]
+            past_kv_len = prefix_hit_len
+            total_kv_len = len(req_tokens)
             compute_len = len(tokens_to_compute)
             input_ids = infinicore.from_list(
                 [tokens_to_compute], dtype=infinicore.int64
             )
             position_ids = infinicore.from_list(
-                [list(range(num_cached, num_cached + compute_len))],
+                [list(range(prefix_hit_len, total_kv_len))],
                 dtype=infinicore.int64,
             )
-            if req.processed_inputs is not None and num_cached == 0:
-                prepared = self.prepare_infer_inputs(req.processed_inputs, req_id=0)
+            if req.processed_inputs is not None:
+                prepared = self.prepare_infer_inputs(
+                    req.processed_inputs,
+                    req_id=0,
+                    prefix_hit_len=prefix_hit_len,
+                )
+                input_ids = prepared["input_ids"]
+                position_ids = prepared["position_ids"]
+                compute_len = int(input_ids.shape[1])
+                total_kv_len = past_kv_len + compute_len
                 for key in (
                     "pixel_values",
                     "image_position_ids",
@@ -549,7 +770,9 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
                     if key in prepared:
                         mm_kwargs[key] = prepared[key]
         else:
-            seq_len = req.get_total_length()
+            total_kv_len = req.get_total_length()
+            current_position = total_kv_len - 1
+            past_kv_len = current_position
             compute_len = 1
             last_token = (
                 req.generated_token_ids[-1]
@@ -557,19 +780,56 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
                 else req.prompt_token_ids[-1]
             )
             input_ids = infinicore.from_list([[last_token]], dtype=infinicore.int64)
-            position_ids = infinicore.from_list([[seq_len - 1]], dtype=infinicore.int64)
+            position_ids = infinicore.from_list(
+                [[current_position]], dtype=infinicore.int64
+            )
+
+        row = int(getattr(scheduler_output, "physical_row", 0))
+        cache_capacity = int(getattr(scheduler_output, "cache_capacity", 1))
+        cache_row_length = int(
+            getattr(scheduler_output, "cache_row_length", total_kv_len)
+        )
+        if (
+            row < 0
+            or row >= cache_capacity
+            or cache_row_length <= 0
+            or past_kv_len < 0
+            or compute_len <= 0
+            or total_kv_len != past_kv_len + compute_len
+            or total_kv_len > cache_row_length
+        ):
+            raise ValueError("static scheduler supplied an invalid cache row")
+
+        slot_mapping = [
+            row * cache_row_length + past_kv_len + offset
+            for offset in range(compute_len)
+        ]
 
         return {
             "input_ids": input_ids,
             "position_ids": position_ids,
             "past_kv_lengths": infinicore.from_list(
-                [num_cached], dtype=infinicore.int32
+                [past_kv_len], dtype=infinicore.int32
             ),
-            "total_kv_lengths": infinicore.from_list([seq_len], dtype=infinicore.int32),
+            "total_kv_lengths": infinicore.from_list(
+                [total_kv_len], dtype=infinicore.int32
+            ),
             "input_offsets": infinicore.from_list(
                 [0, compute_len], dtype=infinicore.int32
             ),
-            "cu_seqlens": infinicore.from_list([0, seq_len], dtype=infinicore.int32),
+            "cu_seqlens": infinicore.from_list(
+                [0, total_kv_len], dtype=infinicore.int32
+            ),
+            "block_tables": (
+                infinicore.from_list([[row]], dtype=infinicore.int32)
+                if cache_capacity > 1
+                else None
+            ),
+            "slot_mapping": (
+                infinicore.from_list(slot_mapping, dtype=infinicore.int64)
+                if cache_capacity > 1
+                else None
+            ),
             "temperature": temperature,
             "top_k": top_k,
             "top_p": top_p,

@@ -188,13 +188,14 @@ infinilm::runtime::Tensor Gemma4UnifiedImageProjection::forward(
         infini::ops::Embedding::DefaultConfig(dev), y_ids, pos_y_table_, pos_y);
     INFINILM_TRACE_OP(Embedding, pos_y);
 
+    // Match HF rounding order: combine (pos_x + pos_y) first, then add to patch hidden states h.
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Add::DefaultConfig(dev), pos_x, pos_y, pos_x);
+    INFINILM_TRACE_OP(Add, pos_x);
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Add::DefaultConfig(dev), h, pos_x, h);
-    INFINILM_TRACE_OP(Add, h);
-    infinilm::execution::submit<infini::ops::Add>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Add::DefaultConfig(dev), h, pos_y, h);
     INFINILM_TRACE_OP(Add, h);
 
     // Step 5: pos_norm (steps 6-7 run in model.embed_vision)

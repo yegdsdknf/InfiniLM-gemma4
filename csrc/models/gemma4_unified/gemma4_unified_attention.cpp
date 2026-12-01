@@ -349,7 +349,42 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::build_attention_mask_(
             runtime, policy, infini::ops::Triu::DefaultConfig(dev), mask, diag_self + 1, mask);
     }
 
-    // 2. Sliding-window lower exclusion (sliding layers only):
+    // 2. Asymmetric vision bidirectional blocks (ONLY on sliding layers, never on full layers!).
+    // Applied BEFORE the sliding-window lower exclusion so any visual block exceeding
+    // sliding_window (e.g. 1120 visual tokens > 1024) still respects k_pos > q_pos - sliding_window,
+    // matching HF's `(causal OR same_vision_block) AND (k > q - sliding_window)`.
+    if (is_sliding_
+        && use_bidirectional_attention_ == "vision"
+        && mm_metadata.visual_token_ranges.has_value()
+        && !mm_metadata.visual_token_ranges->empty()) {
+        const auto &ranges = *mm_metadata.visual_token_ranges;
+        if (ranges.size() % 2 != 0) {
+            throw std::invalid_argument("Gemma4UnifiedAttention visual_token_ranges must contain [start, end) pairs");
+        }
+        const size_t q_end_g = cache_pos + seq_len;
+        const size_t k_end_g = kv_start + kv_len;
+        for (size_t idx = 0; idx + 1 < ranges.size(); idx += 2) {
+            const size_t v_start = ranges[idx];
+            const size_t v_end = ranges[idx + 1];
+            if (v_end <= v_start) {
+                continue;
+            }
+            const size_t q_lo_g = std::max(v_start, cache_pos);
+            const size_t q_hi_g = std::min(v_end, q_end_g);
+            const size_t k_lo_g = std::max(v_start, kv_start);
+            const size_t k_hi_g = std::min(v_end, k_end_g);
+            if (q_lo_g < q_hi_g && k_lo_g < k_hi_g) {
+                auto block = mask->narrow({
+                    {0, q_lo_g - cache_pos, q_hi_g - q_lo_g},
+                    {1, k_lo_g - kv_start, k_hi_g - k_lo_g},
+                });
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, policy, infini::ops::Fill::DefaultConfig(dev), block, 0.0, block);
+            }
+        }
+    }
+
+    // 3. Sliding-window lower exclusion (sliding layers only, applied LAST):
     // k_pos <= q_pos - sliding_window <=> col - row <= diag_self - sliding_window.
     if (is_sliding_ && sliding_window_ > 0) {
         const int64_t lower_diag = diag_self - static_cast<int64_t>(sliding_window_);
@@ -361,37 +396,6 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::build_attention_mask_(
                 runtime, policy, infini::ops::Tril::DefaultConfig(dev), lower_mask, lower_diag, lower_mask);
             infinilm::execution::submit<infini::ops::Add>(
                 runtime, policy, infini::ops::Add::DefaultConfig(dev), mask, lower_mask, mask);
-        }
-
-        // 3. Asymmetric vision bidirectional blocks (ONLY on sliding layers, never on full layers!).
-        if (use_bidirectional_attention_ == "vision"
-            && mm_metadata.visual_token_ranges.has_value()
-            && !mm_metadata.visual_token_ranges->empty()) {
-            const auto &ranges = *mm_metadata.visual_token_ranges;
-            if (ranges.size() % 2 != 0) {
-                throw std::invalid_argument("Gemma4UnifiedAttention visual_token_ranges must contain [start, end) pairs");
-            }
-            const size_t q_end_g = cache_pos + seq_len;
-            const size_t k_end_g = kv_start + kv_len;
-            for (size_t idx = 0; idx + 1 < ranges.size(); idx += 2) {
-                const size_t v_start = ranges[idx];
-                const size_t v_end = ranges[idx + 1];
-                if (v_end <= v_start) {
-                    continue;
-                }
-                const size_t q_lo_g = std::max(v_start, cache_pos);
-                const size_t q_hi_g = std::min(v_end, q_end_g);
-                const size_t k_lo_g = std::max(v_start, kv_start);
-                const size_t k_hi_g = std::min(v_end, k_end_g);
-                if (q_lo_g < q_hi_g && k_lo_g < k_hi_g) {
-                    auto block = mask->narrow({
-                        {0, q_lo_g - cache_pos, q_hi_g - q_lo_g},
-                        {1, k_lo_g - kv_start, k_hi_g - k_lo_g},
-                    });
-                    infinilm::execution::submit<infini::ops::Fill>(
-                        runtime, policy, infini::ops::Fill::DefaultConfig(dev), block, 0.0, block);
-                }
-            }
         }
     }
 
@@ -504,6 +508,12 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
     size_t physical_row = 0;
     if (batch_size == 1 && attn_meta.static_prefill_host.has_value()) {
         physical_row = attn_meta.static_prefill_host->physical_row;
+    } else if (batch_size == 1
+               && attn_meta.block_tables.has_value()
+               && *attn_meta.block_tables
+               && (*attn_meta.block_tables)->numel() > 0) {
+        physical_row = read_first_i32_length(
+            runtime, std::nullopt, attn_meta.block_tables, "block_tables");
     }
     if (batch_size > cache_capacity || physical_row + batch_size > cache_capacity) {
         throw std::invalid_argument("Gemma4UnifiedAttention batch exceeds KV cache capacity");

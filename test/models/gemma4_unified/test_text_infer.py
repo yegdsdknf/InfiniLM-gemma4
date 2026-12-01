@@ -55,6 +55,147 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
         pos = compute_effective_position_ids(np.array([0, 0, 1, 1, 1], dtype=np.int64))
         np.testing.assert_array_equal(pos, np.array([0, 0, 0, 1, 2], dtype=np.int64))
 
+    def test_padding_compaction_and_all_zero_mask_guard(self):
+        from infinilm.processors.gemma4_unified_processor import (
+            compact_single_request_padding,
+        )
+
+        # Left padding
+        left = compact_single_request_padding(
+            {
+                "input_ids": np.array([[0, 0, 2, 10, 11]], dtype=np.int64),
+                "attention_mask": np.array([[0, 0, 1, 1, 1]], dtype=np.int64),
+                "mm_token_type_ids": np.array([[0, 0, 0, 1, 0]], dtype=np.int64),
+            }
+        )
+        np.testing.assert_array_equal(left["input_ids"], np.array([[2, 10, 11]]))
+        np.testing.assert_array_equal(left["attention_mask"], np.array([[1, 1, 1]]))
+        np.testing.assert_array_equal(left["mm_token_type_ids"], np.array([[0, 1, 0]]))
+
+        # Right padding
+        right = compact_single_request_padding(
+            {
+                "input_ids": np.array([[2, 10, 11, 0, 0]], dtype=np.int64),
+                "attention_mask": np.array([[1, 1, 1, 0, 0]], dtype=np.int64),
+            }
+        )
+        np.testing.assert_array_equal(right["input_ids"], np.array([[2, 10, 11]]))
+        np.testing.assert_array_equal(right["attention_mask"], np.array([[1, 1, 1]]))
+
+        # All-zero attention_mask must raise explicitly
+        with self.assertRaises(ValueError):
+            compact_single_request_padding(
+                {
+                    "input_ids": np.array([[0, 0, 0]], dtype=np.int64),
+                    "attention_mask": np.array([[0, 0, 0]], dtype=np.int64),
+                }
+            )
+
+    def test_static_scheduler_build_model_inputs_prefill_decode_and_prefix(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from infinilm.processors.gemma4_unified_processor import (
+            Gemma4UnifiedProcessor,
+        )
+
+        class _FakeTensor:
+            def __init__(self, arr):
+                self.arr = np.asarray(arr)
+                self.shape = self.arr.shape
+
+        fake_ic = SimpleNamespace(
+            int64="int64",
+            int32="int32",
+            from_list=lambda data, dtype=None: _FakeTensor(data),
+            from_numpy=lambda arr: _FakeTensor(arr),
+        )
+
+        proc = object.__new__(Gemma4UnifiedProcessor)
+        proc.image_token_id = 240
+        proc.audio_token_id = 241
+        proc.raw_patch_dim = 108
+        proc.audio_frame_dim = 16
+        proc.model_dtype_name = "float32"
+
+        class _FakeReq:
+            def __init__(self, prompt_ids, generated_ids=None, processed_inputs=None):
+                self.prompt_token_ids = list(prompt_ids)
+                self.generated_token_ids = list(generated_ids or [])
+                self.processed_inputs = processed_inputs
+                self.num_local_cached_tokens = 0  # StaticScheduler never updates this!
+
+            def get_input_tokens(self):
+                return self.prompt_token_ids
+
+            def get_total_length(self):
+                return len(self.prompt_token_ids) + len(self.generated_token_ids)
+
+        with patch.dict("sys.modules", {"infinilm._core": fake_ic}):
+            # 1) Prefill of 4 tokens
+            req = _FakeReq([2, 10, 11, 12])
+            so_pre = SimpleNamespace(
+                scheduled_requests=[req],
+                is_prefill=True,
+                prefix_hit_len=0,
+                physical_row=0,
+                cache_capacity=1,
+                cache_row_length=64,
+            )
+            mi_pre = proc.build_model_inputs(so_pre)
+            self.assertEqual(mi_pre["past_kv_lengths"].arr.tolist(), [0])
+            self.assertEqual(mi_pre["total_kv_lengths"].arr.tolist(), [4])
+            self.assertEqual(mi_pre["position_ids"].arr.tolist(), [[0, 1, 2, 3]])
+            self.assertIsNone(mi_pre["block_tables"])
+
+            # 2) Decode step 1 after 1 generated token (total=5): MUST have past=[4], total=[5], pos=[[4]]
+            req.generated_token_ids.append(99)
+            so_dec1 = SimpleNamespace(
+                scheduled_requests=[req],
+                is_prefill=False,
+                prefix_hit_len=0,
+                physical_row=0,
+                cache_capacity=1,
+                cache_row_length=64,
+            )
+            mi_dec1 = proc.build_model_inputs(so_dec1)
+            self.assertEqual(mi_dec1["input_ids"].arr.tolist(), [[99]])
+            self.assertEqual(mi_dec1["position_ids"].arr.tolist(), [[4]])
+            self.assertEqual(mi_dec1["past_kv_lengths"].arr.tolist(), [4])
+            self.assertEqual(mi_dec1["total_kv_lengths"].arr.tolist(), [5])
+
+            # 3) Decode step 2 (total=6) on non-zero physical_row with cache_capacity=2
+            req.generated_token_ids.append(100)
+            so_dec2 = SimpleNamespace(
+                scheduled_requests=[req],
+                is_prefill=False,
+                prefix_hit_len=0,
+                physical_row=1,
+                cache_capacity=2,
+                cache_row_length=64,
+            )
+            mi_dec2 = proc.build_model_inputs(so_dec2)
+            self.assertEqual(mi_dec2["past_kv_lengths"].arr.tolist(), [5])
+            self.assertEqual(mi_dec2["total_kv_lengths"].arr.tolist(), [6])
+            self.assertEqual(mi_dec2["block_tables"].arr.tolist(), [[1]])
+            self.assertEqual(mi_dec2["slot_mapping"].arr.tolist(), [64 + 5])
+
+            # 4) Prefill with prefix_hit_len=2
+            req2 = _FakeReq([2, 10, 13, 14])
+            so_hit = SimpleNamespace(
+                scheduled_requests=[req2],
+                is_prefill=True,
+                prefix_hit_len=2,
+                physical_row=0,
+                cache_capacity=1,
+                cache_row_length=64,
+            )
+            mi_hit = proc.build_model_inputs(so_hit)
+            self.assertEqual(mi_hit["input_ids"].arr.tolist(), [[13, 14]])
+            self.assertEqual(mi_hit["position_ids"].arr.tolist(), [[2, 3]])
+            self.assertEqual(mi_hit["past_kv_lengths"].arr.tolist(), [2])
+            self.assertEqual(mi_hit["total_kv_lengths"].arr.tolist(), [4])
+
     @unittest.skipUnless(
         has_native_infinilm() and detect_test_device() != "cpu",
         "Native gemma4_unified forward requires accelerator Slot 0 providers (e.g. metax)",
@@ -98,6 +239,95 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
             for tok_tensor in outputs:
                 tok = int(tok_tensor.to_numpy()[0])
                 self.assertNotIn(tok, suppressed)
+
+    @unittest.skipUnless(
+        has_native_infinilm() and detect_test_device() != "cpu",
+        "Native gemma4_unified forward requires accelerator Slot 0 providers (e.g. metax)",
+    )
+    def test_synthetic_padding_equivalence_and_symmetric_bf16_softcap(self):
+        import infinilm._core as infinicore
+        from infinilm.cache import StaticKVCacheConfig
+        from infinilm.distributed import DistConfig
+        from infinilm.infer_engine import GenerationConfig, InferEngine
+        from infinilm.modeling_utils import load_model_state_dict_by_file
+        from infinilm.processors.gemma4_unified_processor import Gemma4UnifiedProcessor
+
+        device_type = detect_test_device()
+        cfg = make_tiny_unified_config(dtype="bfloat16", tie_word_embeddings=True)
+        prev_mode = os.environ.get("GEMMA4_UNIFIED_BF16_SOFTCAP_MODE")
+        os.environ["GEMMA4_UNIFIED_BF16_SOFTCAP_MODE"] = "symmetric"
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                model_dir = Path(tmpdir)
+                write_synthetic_checkpoint(model_dir, cfg, sharded=False)
+                engine = InferEngine(
+                    str(model_dir),
+                    device=infinicore.device(device_type, 0),
+                    distributed_config=DistConfig(1),
+                    cache_config=StaticKVCacheConfig(
+                        max_batch_size=1, max_cache_len=32
+                    ),
+                    attention_backend="default",
+                )
+                load_model_state_dict_by_file(
+                    engine, str(model_dir), dtype=engine.dtype
+                )
+
+                proc = object.__new__(Gemma4UnifiedProcessor)
+                proc.image_token_id = cfg["image_token_id"]
+                proc.audio_token_id = cfg["audio_token_id"]
+                proc.raw_patch_dim = 108
+                proc.audio_frame_dim = 16
+                proc.model_dtype_name = "bfloat16"
+
+                variants = {
+                    "nopad": {
+                        "input_ids": np.array([[2, 10, 11, 12, 13]], dtype=np.int64),
+                        "attention_mask": np.array([[1, 1, 1, 1, 1]], dtype=np.int64),
+                    },
+                    "leftpad": {
+                        "input_ids": np.array(
+                            [[0, 0, 2, 10, 11, 12, 13]], dtype=np.int64
+                        ),
+                        "attention_mask": np.array(
+                            [[0, 0, 1, 1, 1, 1, 1]], dtype=np.int64
+                        ),
+                    },
+                    "rightpad": {
+                        "input_ids": np.array(
+                            [[2, 10, 11, 12, 13, 0, 0]], dtype=np.int64
+                        ),
+                        "attention_mask": np.array(
+                            [[1, 1, 1, 1, 1, 0, 0]], dtype=np.int64
+                        ),
+                    },
+                }
+
+                gen_cfg = GenerationConfig(
+                    max_new_tokens=3,
+                    temperature=1.0,
+                    top_k=1,
+                    top_p=1.0,
+                    stop_on_eos=False,
+                )
+                results = {}
+                for name, enc in variants.items():
+                    engine.reset_cache(
+                        StaticKVCacheConfig(max_batch_size=1, max_cache_len=32)
+                    )
+                    kw = proc.prepare_infer_inputs(enc, req_id=0)
+                    ids = kw.pop("input_ids")
+                    kw.pop("position_ids", None)
+                    out = engine.generate(ids, gen_cfg, **kw)
+                    results[name] = [int(t.to_numpy()[0]) for t in out]
+
+                self.assertEqual(results["leftpad"], results["nopad"])
+                self.assertEqual(results["rightpad"], results["nopad"])
+        finally:
+            if prev_mode is None:
+                os.environ.pop("GEMMA4_UNIFIED_BF16_SOFTCAP_MODE", None)
+            else:
+                os.environ["GEMMA4_UNIFIED_BF16_SOFTCAP_MODE"] = prev_mode
 
     @unittest.skipUnless(
         has_native_infinilm() and os.environ.get("GEMMA4_UNIFIED_MODEL_PATH"),

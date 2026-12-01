@@ -70,15 +70,20 @@ private:
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
 
     // Device-side constants for final_logit_softcapping:
-    // cap * tanh(x / cap) = (2 * cap) * sigmoid((2 / cap) * x) - cap
+    // Standard:  cap * tanh(x / cap) = (2 * cap) * sigmoid((2 / cap) * x) - cap
+    // Symmetric: cap * tanh(x / cap) = cap * (sigmoid(z) - sigmoid(-z)), z = (2 / cap) * x
     // FP32 constants are used whenever logits are FP32 or device supports Cast;
     // model-dtype constants are used on devices without native Cast (e.g. MetaX BF16).
+    bool has_device_cast_{false};
+    bool use_symmetric_bf16_softcap_{false};
     infinilm::runtime::Tensor softcap_inv_half_cap_;
     infinilm::runtime::Tensor softcap_two_cap_;
     infinilm::runtime::Tensor softcap_neg_cap_;
     infinilm::runtime::Tensor softcap_inv_half_cap_model_;
     infinilm::runtime::Tensor softcap_two_cap_model_;
     infinilm::runtime::Tensor softcap_neg_cap_model_;
+    infinilm::runtime::Tensor softcap_cap_model_;
+    infinilm::runtime::Tensor softcap_neg_one_model_;
 };
 
 } // namespace infinilm::models::gemma4_unified

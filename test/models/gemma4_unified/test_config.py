@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from _common import (
+    assert_device_trace_no_cpu_fallback,
     detect_test_device,
     expected_weight_shapes,
     has_native_infinilm,
@@ -106,6 +107,45 @@ class TestGemma4UnifiedConfig(unittest.TestCase):
             _BUILTIN_PROCESSORS["gemma4_unified"],
             ("gemma4_unified_processor", "Gemma4UnifiedProcessor"),
         )
+
+    def test_trace_checker_parses_json_and_rejects_cpu_fallback(self):
+        valid_trace = "\n".join(
+            [
+                '[INFINI_OPS_TRACE_CALLS] {"operator_name": "Embedding", "device_type": "metax", "implementation": 0}',
+                '[INFINI_OPS_TRACE_CALLS] {"operator_name": "RmsNorm", "device_type": "metax", "implementation": 0}',
+                '[INFINI_OPS_TRACE_CALLS] {"operator_name": "Gemm", "device_type": "metax", "implementation": 0}',
+                '[INFINI_OPS_TRACE_CALLS] {"operator_name": "RotaryEmbedding", "device_type": "metax", "implementation": 0}',
+                '[INFINI_OPS_TRACE_CALLS] {"operator_name": "Softmax", "device_type": "metax", "implementation": 0}',
+            ]
+        )
+        pairs = assert_device_trace_no_cpu_fallback(
+            valid_trace, expected_device="metax"
+        )
+        self.assertEqual(len(pairs), 5)
+
+        # Empty / missing provider trace must fail.
+        with self.assertRaises(AssertionError):
+            assert_device_trace_no_cpu_fallback("", expected_device="metax")
+
+        # JSON trace with operator_name BEFORE device_type=="cpu" must fail (all ops, incl. Sigmoid).
+        for bad_line in (
+            '[INFINI_OPS_TRACE_CALLS] {"operator_name": "Gemm", "device_type": "cpu", "implementation": 0}',
+            '[INFINI_OPS_TRACE_CALLS] {"operator_name": "Sigmoid", "device_type": "cpu", "implementation": 0}',
+            "Gemm device=cpu",
+            "cpu Sigmoid",
+        ):
+            with self.assertRaises(AssertionError, msg=f"Should reject: {bad_line}"):
+                assert_device_trace_no_cpu_fallback(
+                    valid_trace + "\n" + bad_line, expected_device="metax"
+                )
+
+        # Missing required operator must fail.
+        with self.assertRaises(AssertionError):
+            assert_device_trace_no_cpu_fallback(
+                valid_trace,
+                expected_device="metax",
+                required_ops=("Embedding", "LayerNorm"),
+            )
 
     @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
     def test_native_registration_and_256k_config_parse(self):

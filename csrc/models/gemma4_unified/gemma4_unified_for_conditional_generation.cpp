@@ -11,10 +11,12 @@
 #include <base/fill.h>
 #include <base/mul.h>
 #include <base/sigmoid.h>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace infinilm::models::gemma4_unified {
@@ -269,6 +271,11 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
                     runtime, config_.hidden_size, config_.vocab_size, false, config_.dtype));
         }
 
+        has_device_cast_ = !infini::ops::Cast::active_implementation_indices(runtime.device().type()).empty();
+        if (const char *softcap_mode = std::getenv("GEMMA4_UNIFIED_BF16_SOFTCAP_MODE")) {
+            use_symmetric_bf16_softcap_ = (std::string(softcap_mode) == "symmetric");
+        }
+
         if (config_.final_logit_softcapping.has_value()) {
             const double cap = *config_.final_logit_softcapping;
             const auto dev = runtime.device().type();
@@ -292,6 +299,8 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
                 softcap_inv_half_cap_model_ = infinilm::runtime::Tensor::empty(runtime, {1}, config_.dtype);
                 softcap_two_cap_model_ = infinilm::runtime::Tensor::empty(runtime, {1}, config_.dtype);
                 softcap_neg_cap_model_ = infinilm::runtime::Tensor::empty(runtime, {1}, config_.dtype);
+                softcap_cap_model_ = infinilm::runtime::Tensor::empty(runtime, {1}, config_.dtype);
+                softcap_neg_one_model_ = infinilm::runtime::Tensor::empty(runtime, {1}, config_.dtype);
                 infinilm::execution::submit<infini::ops::Fill>(
                     runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
                     infini::ops::Fill::DefaultConfig(dev),
@@ -304,6 +313,14 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
                     runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
                     infini::ops::Fill::DefaultConfig(dev),
                     softcap_neg_cap_model_, -cap, softcap_neg_cap_model_);
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Fill::DefaultConfig(dev),
+                    softcap_cap_model_, cap, softcap_cap_model_);
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Fill::DefaultConfig(dev),
+                    softcap_neg_one_model_, -1.0, softcap_neg_one_model_);
             }
         }
 
@@ -342,8 +359,7 @@ infinilm::runtime::Tensor Gemma4UnifiedForConditionalGeneration::apply_softcap_a
         bool casted_to_fp32 = false;
 
         if (!is_fp32) {
-            const bool has_device_cast = !infini::ops::Cast::active_implementation_indices(dev).empty();
-            if (has_device_cast) {
+            if (has_device_cast_) {
                 auto cast_cfg = infini::ops::Cast::DefaultConfig(dev);
                 auto fp32_buf = infinilm::runtime::Tensor::empty(runtime, out->shape(), infinilm::runtime::DataType::kFloat32);
                 if (infini::ops::Cast::CanMake(
@@ -368,22 +384,53 @@ infinilm::runtime::Tensor Gemma4UnifiedForConditionalGeneration::apply_softcap_a
             }
         }
 
-        infinilm::execution::submit<infini::ops::Mul>(
-            runtime, policy, infini::ops::Mul::DefaultConfig(dev),
-            work, inv_half_cap, work);
-        INFINILM_TRACE_OP(Mul, work);
-        infinilm::execution::submit<infini::ops::Sigmoid>(
-            runtime, policy, infini::ops::Sigmoid::DefaultConfig(dev),
-            work, work);
-        INFINILM_TRACE_OP(Sigmoid, work);
-        infinilm::execution::submit<infini::ops::Mul>(
-            runtime, policy, infini::ops::Mul::DefaultConfig(dev),
-            work, two_cap, work);
-        INFINILM_TRACE_OP(Mul, work);
-        infinilm::execution::submit<infini::ops::Add>(
-            runtime, policy, infini::ops::Add::DefaultConfig(dev),
-            work, neg_cap, work);
-        INFINILM_TRACE_OP(Add, work);
+        if (!is_fp32 && !casted_to_fp32 && use_symmetric_bf16_softcap_) {
+            // Symmetric BF16 softcap A/B path (Slot 0 only, zero CPU fallback):
+            // z = (2 / cap) * x; out = cap * (sigmoid(z) - sigmoid(-z))
+            // Uses Add(sig_pos, sig_neg, -1.0, work) to preserve finer BF16 spacing in [0, 1].
+            infinilm::execution::submit<infini::ops::Mul>(
+                runtime, policy, infini::ops::Mul::DefaultConfig(dev),
+                work, inv_half_cap, work);
+            INFINILM_TRACE_OP(Mul, work);
+            auto neg_z = infinilm::runtime::Tensor::empty(runtime, work->shape(), work->dtype());
+            infinilm::execution::submit<infini::ops::Mul>(
+                runtime, policy, infini::ops::Mul::DefaultConfig(dev),
+                work, softcap_neg_one_model_, neg_z);
+            INFINILM_TRACE_OP(Mul, neg_z);
+            infinilm::execution::submit<infini::ops::Sigmoid>(
+                runtime, policy, infini::ops::Sigmoid::DefaultConfig(dev),
+                work, work);
+            INFINILM_TRACE_OP(Sigmoid, work);
+            infinilm::execution::submit<infini::ops::Sigmoid>(
+                runtime, policy, infini::ops::Sigmoid::DefaultConfig(dev),
+                neg_z, neg_z);
+            INFINILM_TRACE_OP(Sigmoid, neg_z);
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, policy, infini::ops::Add::DefaultConfig(dev),
+                work, neg_z, -1.0, work);
+            INFINILM_TRACE_OP(Add, work);
+            infinilm::execution::submit<infini::ops::Mul>(
+                runtime, policy, infini::ops::Mul::DefaultConfig(dev),
+                work, softcap_cap_model_, work);
+            INFINILM_TRACE_OP(Mul, work);
+        } else {
+            infinilm::execution::submit<infini::ops::Mul>(
+                runtime, policy, infini::ops::Mul::DefaultConfig(dev),
+                work, inv_half_cap, work);
+            INFINILM_TRACE_OP(Mul, work);
+            infinilm::execution::submit<infini::ops::Sigmoid>(
+                runtime, policy, infini::ops::Sigmoid::DefaultConfig(dev),
+                work, work);
+            INFINILM_TRACE_OP(Sigmoid, work);
+            infinilm::execution::submit<infini::ops::Mul>(
+                runtime, policy, infini::ops::Mul::DefaultConfig(dev),
+                work, two_cap, work);
+            INFINILM_TRACE_OP(Mul, work);
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, policy, infini::ops::Add::DefaultConfig(dev),
+                work, neg_cap, work);
+            INFINILM_TRACE_OP(Add, work);
+        }
         if (casted_to_fp32) {
             infinilm::execution::submit<infini::ops::Cast>(
                 runtime, policy, infini::ops::Cast::DefaultConfig(dev), work, out);
