@@ -342,22 +342,26 @@ infinilm::runtime::Tensor Gemma4UnifiedForConditionalGeneration::apply_softcap_a
         bool casted_to_fp32 = false;
 
         if (!is_fp32) {
-            auto cast_cfg = infini::ops::Cast::DefaultConfig(dev);
-            auto fp32_buf = infinilm::runtime::Tensor::empty(runtime, out->shape(), infinilm::runtime::DataType::kFloat32);
-            if (infini::ops::Cast::CanMake(
-                    cast_cfg,
-                    infinilm::execution::detail::view(out),
-                    infinilm::execution::detail::view(fp32_buf))
-                && infini::ops::Cast::CanMake(
-                    cast_cfg,
-                    infinilm::execution::detail::view(fp32_buf),
-                    infinilm::execution::detail::view(out))) {
-                infinilm::execution::submit<infini::ops::Cast>(
-                    runtime, policy, cast_cfg, out, fp32_buf);
-                INFINILM_TRACE_OP(Cast, fp32_buf);
-                work = std::move(fp32_buf);
-                casted_to_fp32 = true;
-            } else {
+            const bool has_device_cast = !infini::ops::Cast::active_implementation_indices(dev).empty();
+            if (has_device_cast) {
+                auto cast_cfg = infini::ops::Cast::DefaultConfig(dev);
+                auto fp32_buf = infinilm::runtime::Tensor::empty(runtime, out->shape(), infinilm::runtime::DataType::kFloat32);
+                if (infini::ops::Cast::CanMake(
+                        cast_cfg,
+                        infinilm::execution::detail::view(out),
+                        infinilm::execution::detail::view(fp32_buf))
+                    && infini::ops::Cast::CanMake(
+                        cast_cfg,
+                        infinilm::execution::detail::view(fp32_buf),
+                        infinilm::execution::detail::view(out))) {
+                    infinilm::execution::submit<infini::ops::Cast>(
+                        runtime, policy, cast_cfg, out, fp32_buf);
+                    INFINILM_TRACE_OP(Cast, fp32_buf);
+                    work = std::move(fp32_buf);
+                    casted_to_fp32 = true;
+                }
+            }
+            if (!casted_to_fp32) {
                 inv_half_cap = softcap_inv_half_cap_model_;
                 two_cap = softcap_two_cap_model_;
                 neg_cap = softcap_neg_cap_model_;
