@@ -1,12 +1,18 @@
 """Host tests for the single-pass Gemma4 benchmark."""
 
+import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
-from examples.bench_gemma4_unified import _query_vram_kb, _run_generation
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from examples.bench_gemma4_unified import _query_vram_kb, _run_generation  # noqa: E402
 
 
 def test_single_pass_step_timing_and_background_peak():
