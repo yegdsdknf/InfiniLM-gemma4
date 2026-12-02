@@ -506,14 +506,15 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
     }
 
     size_t physical_row = 0;
-    if (batch_size == 1 && attn_meta.static_prefill_host.has_value()) {
-        physical_row = attn_meta.static_prefill_host->physical_row;
-    } else if (batch_size == 1
-               && attn_meta.block_tables.has_value()
-               && *attn_meta.block_tables
-               && (*attn_meta.block_tables)->numel() > 0) {
-        physical_row = read_first_i32_length(
-            runtime, std::nullopt, attn_meta.block_tables, "block_tables");
+    if (cache_capacity > 1 && batch_size == 1) {
+        if (attn_meta.static_prefill_host.has_value()) {
+            physical_row = attn_meta.static_prefill_host->physical_row;
+        } else if (attn_meta.block_tables.has_value()
+                   && *attn_meta.block_tables
+                   && (*attn_meta.block_tables)->numel() > 0) {
+            physical_row = read_first_i32_length(
+                runtime, std::nullopt, attn_meta.block_tables, "block_tables");
+        }
     }
     if (batch_size > cache_capacity || physical_row + batch_size > cache_capacity) {
         throw std::invalid_argument("Gemma4UnifiedAttention batch exceeds KV cache capacity");
