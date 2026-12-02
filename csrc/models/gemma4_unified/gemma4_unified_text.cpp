@@ -45,21 +45,27 @@ infinilm::runtime::Tensor Gemma4UnifiedMLP::forward(
     auto [gate, up] = gate_up_proj_->forward_split(runtime, x);
 
     const auto dev = runtime.device().type();
-    // Run GeGLU activation in-place on `gate` slice (eliminates 48x [B, S, intermediate]
-    // temporary allocations; down_proj GEMM natively accepts strided rows via lda).
+    // Run GeGLU in-place when `gate` is contiguous (e.g. decode seq_len == 1) to eliminate
+    // 48 temporary allocations per token. For strided prefill slices (seq_len > 1), write to
+    // a contiguous buffer so Gelu/Mul avoid output IndexToOffset divisions and down_proj GEMM
+    // receives a contiguous input matrix.
+    infinilm::runtime::Tensor activated =
+        gate->is_contiguous()
+            ? gate
+            : infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
     infinilm::execution::submit<infini::ops::Gelu>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Gelu::DefaultConfig(dev),
-        gate, gelu_approximate_, gate);
-    INFINILM_TRACE_OP(Gelu, gate);
+        gate, gelu_approximate_, activated);
+    INFINILM_TRACE_OP(Gelu, activated);
 
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Mul::DefaultConfig(dev),
-        gate, up, gate);
-    INFINILM_TRACE_OP(Mul, gate);
+        activated, up, activated);
+    INFINILM_TRACE_OP(Mul, activated);
 
-    return down_proj_->forward(runtime, gate);
+    return down_proj_->forward(runtime, activated);
 }
 
 Gemma4UnifiedDecoderLayer::Gemma4UnifiedDecoderLayer(
