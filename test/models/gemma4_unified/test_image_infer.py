@@ -251,10 +251,31 @@ class TestGemma4UnifiedImageInfer(unittest.TestCase):
             logits_b = run_logits(img_b)
             logits_c = run_logits(img_c)
 
+            suppressed = set(cfg["suppress_tokens"])
+            vocab_size = logits_a.shape[-1]
+            valid_mask = np.array(
+                [i not in suppressed for i in range(vocab_size)], dtype=bool
+            )
+            for logits in (logits_a, logits_b, logits_c):
+                self.assertTrue(np.all(np.isfinite(logits[..., valid_mask])))
+                self.assertTrue(np.all(np.isneginf(logits[..., ~valid_mask])))
+
             # k=1 MUST be masked from q=6 despite sharing the same visual block!
-            np.testing.assert_allclose(logits_a, logits_b, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(
+                logits_a[..., valid_mask],
+                logits_b[..., valid_mask],
+                rtol=1e-5,
+                atol=1e-5,
+            )
             # k=4 MUST remain visible from q=6!
-            self.assertGreater(float(np.max(np.abs(logits_a - logits_c))), 1e-4)
+            self.assertGreater(
+                float(
+                    np.max(
+                        np.abs(logits_a[..., valid_mask] - logits_c[..., valid_mask])
+                    )
+                ),
+                1e-4,
+            )
 
     @unittest.skipUnless(
         has_native_infinilm() and detect_test_device() != "cpu",
