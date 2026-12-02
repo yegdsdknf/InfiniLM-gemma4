@@ -324,7 +324,7 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::apply_unweighted_v_norm_(
     return out;
 }
 
-infinilm::runtime::Tensor Gemma4UnifiedAttention::build_attention_mask_(
+infinilm::runtime::Tensor Gemma4UnifiedAttention::build_attention_mask(
     infinilm::runtime::Runtime &runtime,
     size_t seq_len,
     size_t kv_len,
@@ -405,7 +405,8 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::build_attention_mask_(
 infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
     const infinilm::runtime::Tensor &position_ids,
     const infinilm::runtime::Tensor &hidden_states,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    const infinilm::runtime::Tensor *precomputed_mask) const {
     auto &runtime = forward_context.require_runtime();
     runtime.assertOwnerThread();
     if (attention_backend_ != backends::AttentionBackend::STATIC_ATTN) {
@@ -465,7 +466,9 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
         if (position_ids->size(0) != batch_size || position_ids->size(1) != seq_len) {
             throw std::invalid_argument("Gemma4UnifiedAttention 2D position_ids shape mismatch");
         }
-        pos_ids_2d = position_ids->contiguous(runtime);
+        if (!position_ids->is_contiguous()) {
+            pos_ids_2d = position_ids->contiguous(runtime);
+        }
     } else {
         throw std::invalid_argument("Gemma4UnifiedAttention expects 1D or 2D position_ids");
     }
@@ -526,10 +529,24 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
 
     auto k_cache_all = cache_slice->narrow({{0, 0, 1}})->squeeze(0); // [B, num_kv, cache_len, D]
     auto v_cache_all = cache_slice->narrow({{0, 1, 1}})->squeeze(0); // [B, num_kv, cache_len, D]
-    auto k_perm = k_4d->permute({0, 2, 1, 3}); // [B, num_kv, S, D]
-    auto v_perm = v_4d->permute({0, 2, 1, 3}); // [B, num_kv, S, D]
-    k_cache_all->narrow({{2, cache_pos, seq_len}})->copy_from(runtime, k_perm);
-    v_cache_all->narrow({{2, cache_pos, seq_len}})->copy_from(runtime, v_perm);
+    if (batch_size == 1 && seq_len == 1) {
+        // Fast decode KV write: 1D contiguous copy for Full layers (num_kv == 1),
+        // 2D strided copy for Sliding layers (halves IndexToOffset divisions vs 4D).
+        auto k_dst = k_cache_all->narrow({{2, cache_pos, 1}});
+        auto v_dst = v_cache_all->narrow({{2, cache_pos, 1}});
+        if (num_key_value_heads_ == 1) {
+            k_dst->squeeze(0)->squeeze(0)->squeeze(0)->copy_from(runtime, k_4d->view({head_dim_}));
+            v_dst->squeeze(0)->squeeze(0)->squeeze(0)->copy_from(runtime, v_4d->view({head_dim_}));
+        } else {
+            k_dst->squeeze(0)->squeeze(1)->copy_from(runtime, k_4d->view({num_key_value_heads_, head_dim_}));
+            v_dst->squeeze(0)->squeeze(1)->copy_from(runtime, v_4d->view({num_key_value_heads_, head_dim_}));
+        }
+    } else {
+        auto k_perm = k_4d->permute({0, 2, 1, 3}); // [B, num_kv, S, D]
+        auto v_perm = v_4d->permute({0, 2, 1, 3}); // [B, num_kv, S, D]
+        k_cache_all->narrow({{2, cache_pos, seq_len}})->copy_from(runtime, k_perm);
+        v_cache_all->narrow({{2, cache_pos, seq_len}})->copy_from(runtime, v_perm);
+    }
 
     // 5. Slice active KV window (Sliding layers read only [kv_start, total_seq_len)).
     size_t kv_start = 0;
@@ -590,8 +607,10 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
 
     // 7. Apply device-side mask (Prefill seq_len > 1; Decode seq_len == 1 is already exact via kv_start..total_seq_len).
     if (seq_len > 1) {
-        auto mask = build_attention_mask_(
-            runtime, seq_len, kv_len, cache_pos, kv_start, attn_probs->dtype(), forward_context.mm_metadata);
+        auto mask = (precomputed_mask != nullptr && *precomputed_mask)
+                      ? *precomputed_mask
+                      : build_attention_mask(
+                            runtime, seq_len, kv_len, cache_pos, kv_start, attn_probs->dtype(), forward_context.mm_metadata);
         infinilm::execution::submit<infini::ops::Add>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Add::DefaultConfig(dev), attn_probs, mask, attn_probs);

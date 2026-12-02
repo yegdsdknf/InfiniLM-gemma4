@@ -229,7 +229,8 @@ void Gemma4UnifiedModel::inject_multimodal_embeddings_(
 
 infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
     const infinilm::InfinilmModel::Input &input,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    bool slice_last_token_before_norm) const {
     auto &runtime = forward_context.require_runtime();
     if (!input.input_ids.has_value() || !*input.input_ids) {
         throw std::invalid_argument("Gemma4UnifiedModel requires input_ids");
@@ -240,7 +241,8 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
 
     auto inputs_embeds = language_model_->embed_tokens_scaled(runtime, *input.input_ids);
     inject_multimodal_embeddings_(inputs_embeds, input, forward_context);
-    return language_model_->forward_embeds(inputs_embeds, *input.position_ids, forward_context);
+    return language_model_->forward_embeds(
+        inputs_embeds, *input.position_ids, forward_context, slice_last_token_before_norm);
 }
 
 Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
@@ -457,16 +459,11 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     const Input &input,
     global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
-    auto hidden_states = model_->forward(input, forward_context);
-
-    // Prefill last-token slicing: avoids materializing [B, S, 262144] (~1.07 GiB for S=2048).
+    // Slice last token BEFORE final norm_ when !sample_all_positions (skips final RmsNorm on
+    // S-1 discarded prefill tokens and avoids materializing [B, S, 262144] ~1.07 GiB for S=2048).
+    const bool slice_last = !input.sample_all_positions;
+    auto hidden_states = model_->forward(input, forward_context, slice_last);
     auto lm_head_input = hidden_states;
-    if (!input.sample_all_positions
-        && hidden_states->ndim() == 3
-        && hidden_states->size(1) > 1) {
-        const size_t seq_len = hidden_states->size(1);
-        lm_head_input = hidden_states->narrow({{1, seq_len - 1, 1}})->contiguous(runtime);
-    }
 
     infinilm::runtime::Tensor logits;
     if (config_.tie_word_embeddings) {

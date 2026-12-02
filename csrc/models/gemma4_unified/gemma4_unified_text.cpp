@@ -45,20 +45,21 @@ infinilm::runtime::Tensor Gemma4UnifiedMLP::forward(
     auto [gate, up] = gate_up_proj_->forward_split(runtime, x);
 
     const auto dev = runtime.device().type();
-    auto activated = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
+    // Run GeGLU activation in-place on `gate` slice (eliminates 48x [B, S, intermediate]
+    // temporary allocations; down_proj GEMM natively accepts strided rows via lda).
     infinilm::execution::submit<infini::ops::Gelu>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Gelu::DefaultConfig(dev),
-        gate, gelu_approximate_, activated);
-    INFINILM_TRACE_OP(Gelu, activated);
+        gate, gelu_approximate_, gate);
+    INFINILM_TRACE_OP(Gelu, gate);
 
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Mul::DefaultConfig(dev),
-        activated, up, activated);
-    INFINILM_TRACE_OP(Mul, activated);
+        gate, up, gate);
+    INFINILM_TRACE_OP(Mul, gate);
 
-    return down_proj_->forward(runtime, activated);
+    return down_proj_->forward(runtime, gate);
 }
 
 Gemma4UnifiedDecoderLayer::Gemma4UnifiedDecoderLayer(
@@ -103,13 +104,14 @@ Gemma4UnifiedDecoderLayer::Gemma4UnifiedDecoderLayer(
 infinilm::runtime::Tensor Gemma4UnifiedDecoderLayer::forward(
     const infinilm::runtime::Tensor &position_ids,
     const infinilm::runtime::Tensor &hidden_states,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    const infinilm::runtime::Tensor *precomputed_mask) const {
     auto &runtime = forward_context.require_runtime();
     const auto dev = runtime.device().type();
 
     // 1. Self-Attention sub-block: post_attention_layernorm(self_attn(input_layernorm(x)))
     auto attn_in = input_layernorm_->forward(runtime, hidden_states);
-    auto attn_out = self_attn_->forward(position_ids, attn_in, forward_context);
+    auto attn_out = self_attn_->forward(position_ids, attn_in, forward_context, precomputed_mask);
     attn_out = post_attention_layernorm_->forward(runtime, attn_out);
 
     // 2. Fused residual add + pre_feedforward_layernorm (Slot 0 FusedAddRmsNorm):
@@ -172,6 +174,11 @@ Gemma4UnifiedTextModel::Gemma4UnifiedTextModel(
                 std::make_shared<Gemma4UnifiedDecoderLayer>(
                     runtime, config, raw_model_config, layer_idx, rank_info,
                     attention_backend, std::move(rope_table)));
+            if (layer->is_sliding() && !first_sliding_layer_) {
+                first_sliding_layer_ = layer;
+            } else if (!layer->is_sliding() && !first_full_layer_) {
+                first_full_layer_ = layer;
+            }
             layers_.push_back(std::move(layer));
         }
 
@@ -207,11 +214,68 @@ infinilm::runtime::Tensor Gemma4UnifiedTextModel::embed_tokens_scaled(
 infinilm::runtime::Tensor Gemma4UnifiedTextModel::forward_embeds(
     const infinilm::runtime::Tensor &inputs_embeds,
     const infinilm::runtime::Tensor &position_ids,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    bool slice_last_token_before_norm) const {
     auto &runtime = forward_context.require_runtime();
     auto hidden_states = inputs_embeds;
+
+    // Normalize 2D contiguous position_ids once across all 48 layers.
+    infinilm::runtime::Tensor pos_ids_2d = position_ids;
+    if (hidden_states->ndim() == 3) {
+        const size_t batch_size = hidden_states->size(0);
+        const size_t seq_len = hidden_states->size(1);
+        if (position_ids->ndim() == 1 && batch_size == 1 && position_ids->size(0) == seq_len) {
+            pos_ids_2d = position_ids->contiguous(runtime)->view({1, seq_len});
+        } else if (position_ids->ndim() == 2 && !position_ids->is_contiguous()) {
+            pos_ids_2d = position_ids->contiguous(runtime);
+        }
+    }
+
+    // Share prefill attention masks across all 40 Sliding layers and all 8 Full layers
+    // (builds at most 2 masks per prefill instead of 48!).
+    infinilm::runtime::Tensor sliding_mask;
+    infinilm::runtime::Tensor full_mask;
+    if (hidden_states->ndim() == 3 && hidden_states->size(1) > 1) {
+        const size_t seq_len = hidden_states->size(1);
+        const auto &attn_meta = forward_context.attn_metadata;
+        if (attn_meta.first_past_sequence_length.has_value()
+            && attn_meta.first_total_sequence_length.has_value()) {
+            const size_t cache_pos = *attn_meta.first_past_sequence_length;
+            const size_t total_seq_len = *attn_meta.first_total_sequence_length;
+            if (total_seq_len == cache_pos + seq_len) {
+                if (first_sliding_layer_) {
+                    const auto &sa = first_sliding_layer_->self_attn();
+                    size_t kv_start = 0;
+                    if (sa->sliding_window() > 0 && cache_pos + 1 > sa->sliding_window()) {
+                        kv_start = cache_pos + 1 - sa->sliding_window();
+                    }
+                    sliding_mask = sa->build_attention_mask(
+                        runtime, seq_len, total_seq_len - kv_start, cache_pos, kv_start,
+                        hidden_states->dtype(), forward_context.mm_metadata);
+                }
+                if (first_full_layer_) {
+                    const auto &fa = first_full_layer_->self_attn();
+                    full_mask = fa->build_attention_mask(
+                        runtime, seq_len, total_seq_len, cache_pos, 0,
+                        hidden_states->dtype(), forward_context.mm_metadata);
+                }
+            }
+        }
+    }
+
     for (const auto &layer : layers_) {
-        hidden_states = layer->forward(position_ids, hidden_states, forward_context);
+        const infinilm::runtime::Tensor *mask_ptr = layer->is_sliding()
+                                                      ? (sliding_mask ? &sliding_mask : nullptr)
+                                                      : (full_mask ? &full_mask : nullptr);
+        hidden_states = layer->forward(pos_ids_2d, hidden_states, forward_context, mask_ptr);
+    }
+
+    if (slice_last_token_before_norm && hidden_states->ndim() == 3 && hidden_states->size(1) > 1) {
+        const size_t seq_len = hidden_states->size(1);
+        hidden_states = hidden_states->narrow({{1, seq_len - 1, 1}});
+        if (!hidden_states->is_contiguous()) {
+            hidden_states = hidden_states->contiguous(runtime);
+        }
     }
     return norm_->forward(runtime, hidden_states);
 }

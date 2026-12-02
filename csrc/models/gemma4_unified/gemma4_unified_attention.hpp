@@ -102,20 +102,10 @@ public:
     infinilm::runtime::Tensor forward(
         const infinilm::runtime::Tensor &position_ids,
         const infinilm::runtime::Tensor &hidden_states,
-        global_state::ForwardContext &forward_context) const;
+        global_state::ForwardContext &forward_context,
+        const infinilm::runtime::Tensor *precomputed_mask = nullptr) const;
 
-    bool is_sliding() const { return is_sliding_; }
-    bool uses_k_eq_v() const { return use_k_eq_v_; }
-    size_t head_dim() const { return head_dim_; }
-    size_t num_attention_heads() const { return num_attention_heads_; }
-    size_t num_key_value_heads() const { return num_key_value_heads_; }
-
-private:
-    infinilm::runtime::Tensor apply_unweighted_v_norm_(
-        infinilm::runtime::Runtime &runtime,
-        const infinilm::runtime::Tensor &v) const;
-
-    infinilm::runtime::Tensor build_attention_mask_(
+    infinilm::runtime::Tensor build_attention_mask(
         infinilm::runtime::Runtime &runtime,
         size_t seq_len,
         size_t kv_len,
@@ -123,6 +113,18 @@ private:
         size_t kv_start,
         infinilm::runtime::DataType dtype,
         const global_state::MultiModalMetadata &mm_metadata) const;
+
+    bool is_sliding() const { return is_sliding_; }
+    bool uses_k_eq_v() const { return use_k_eq_v_; }
+    size_t head_dim() const { return head_dim_; }
+    size_t num_attention_heads() const { return num_attention_heads_; }
+    size_t num_key_value_heads() const { return num_key_value_heads_; }
+    size_t sliding_window() const { return sliding_window_; }
+
+private:
+    infinilm::runtime::Tensor apply_unweighted_v_norm_(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &v) const;
 
     size_t layer_idx_{0};
     size_t hidden_size_{0};

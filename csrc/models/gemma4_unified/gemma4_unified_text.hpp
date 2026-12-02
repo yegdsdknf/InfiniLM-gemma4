@@ -52,9 +52,14 @@ public:
                               backends::AttentionBackend attention_backend,
                               std::shared_ptr<Gemma4UnifiedRopeTable> rope_table);
 
-    infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &position_ids,
-                                      const infinilm::runtime::Tensor &hidden_states,
-                                      global_state::ForwardContext &forward_context) const;
+    infinilm::runtime::Tensor forward(
+        const infinilm::runtime::Tensor &position_ids,
+        const infinilm::runtime::Tensor &hidden_states,
+        global_state::ForwardContext &forward_context,
+        const infinilm::runtime::Tensor *precomputed_mask = nullptr) const;
+
+    bool is_sliding() const { return self_attn_->is_sliding(); }
+    const std::shared_ptr<Gemma4UnifiedAttention> &self_attn() const { return self_attn_; }
 
 private:
     std::shared_ptr<infinilm::layers::RMSNorm> input_layernorm_;
@@ -79,7 +84,8 @@ public:
 
     infinilm::runtime::Tensor forward_embeds(const infinilm::runtime::Tensor &inputs_embeds,
                                              const infinilm::runtime::Tensor &position_ids,
-                                             global_state::ForwardContext &forward_context) const;
+                                             global_state::ForwardContext &forward_context,
+                                             bool slice_last_token_before_norm = false) const;
 
     infinilm::runtime::Tensor embed_tokens_weight() const { return embed_tokens_->weight(); }
 
@@ -89,6 +95,8 @@ private:
     std::shared_ptr<Gemma4UnifiedRopeTable> sliding_rope_table_;
     std::shared_ptr<Gemma4UnifiedRopeTable> full_rope_table_;
     std::vector<std::shared_ptr<Gemma4UnifiedDecoderLayer>> layers_;
+    std::shared_ptr<Gemma4UnifiedDecoderLayer> first_sliding_layer_;
+    std::shared_ptr<Gemma4UnifiedDecoderLayer> first_full_layer_;
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;
 };
 
