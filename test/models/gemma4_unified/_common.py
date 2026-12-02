@@ -6,7 +6,9 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -25,6 +27,35 @@ def has_native_infinilm() -> bool:
         return True
     except Exception:
         return False
+
+
+def _install_host_infinilm_stub_if_needed() -> None:
+    """Allow pure-Python host tests to import submodules when `_infinilm` is not built.
+
+    `python/infinilm/__init__.py` eagerly imports `._core` -> `_infinilm`. On host-only
+    environments (CI / macOS without C++ extensions), registering lightweight package
+    stubs lets pure-Python modules (`processors`, `multimodal`, `_remap_gemma4_unified`)
+    import cleanly while leaving native environments completely untouched.
+    """
+    if has_native_infinilm():
+        return
+    if "infinilm" not in sys.modules:
+        pkg = types.ModuleType("infinilm")
+        pkg.__path__ = [str(PYTHON_ROOT / "infinilm")]
+        pkg.__package__ = "infinilm"
+        sys.modules["infinilm"] = pkg
+    if "infinilm._core" not in sys.modules:
+        core_stub = types.ModuleType("infinilm._core")
+        core_stub.float32 = "float32"
+        core_stub.float16 = "float16"
+        core_stub.bfloat16 = "bfloat16"
+        core_stub.int64 = "int64"
+        core_stub.int32 = "int32"
+        sys.modules["infinilm._core"] = core_stub
+        setattr(sys.modules["infinilm"], "_core", core_stub)
+
+
+_install_host_infinilm_stub_if_needed()
 
 
 def detect_test_device() -> str:
@@ -509,3 +540,37 @@ def assert_device_trace_no_cpu_fallback(
             )
 
     return sorted(seen_pairs)
+
+
+def run_device_trace_subprocess(
+    script: str,
+    *,
+    expected_device: str,
+    required_ops: Sequence[str],
+    extra_env: Optional[Dict[str, str]] = None,
+) -> List[Tuple[str, str]]:
+    """Run a child Python process with checkout `python/` first on PYTHONPATH and validate trace."""
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    checkout_python = str(PYTHON_ROOT)
+    env["PYTHONPATH"] = (
+        f"{checkout_python}{os.pathsep}{existing_pp}"
+        if existing_pp
+        else checkout_python
+    )
+    env["INFINI_OPS_TRACE_CALLS"] = "1"
+    if extra_env:
+        env.update(extra_env)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return assert_device_trace_no_cpu_fallback(
+        proc.stdout + "\n" + proc.stderr,
+        expected_device=expected_device,
+        required_ops=required_ops,
+    )

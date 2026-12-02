@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 
 import numpy as np
 from _common import (
-    assert_device_trace_no_cpu_fallback,
     detect_test_device,
     has_native_infinilm,
     make_tiny_unified_config,
+    run_device_trace_subprocess,
     write_synthetic_checkpoint,
 )
 
@@ -300,38 +301,65 @@ class TestGemma4UnifiedAudioInfer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             model_dir = Path(tmpdir)
             write_synthetic_checkpoint(model_dir, cfg, sharded=False)
-            env = dict(os.environ)
-            env["INFINI_OPS_TRACE_CALLS"] = "1"
-            cmd = [
-                sys.executable,
-                "-c",
-                (
-                    "import os, numpy as np, torch, infinilm._core as c; "
-                    "from infinilm.cache import StaticKVCacheConfig; "
-                    "from infinilm.distributed import DistConfig; "
-                    "from infinilm.infer_engine import GenerationConfig, InferEngine; "
-                    "from infinilm.modeling_utils import load_model_state_dict_by_file; "
-                    f"e = InferEngine({str(model_dir)!r}, device=c.device({device_type!r}, 0), "
-                    "distributed_config=DistConfig(1), "
-                    "cache_config=StaticKVCacheConfig(1, 32), attention_backend='default'); "
-                    f"load_model_state_dict_by_file(e, {str(model_dir)!r}, dtype=e.dtype); "
-                    "img = torch.zeros((2, 108), dtype=torch.bfloat16); "
-                    "pos = np.array([[0, 0], [1, 0]], dtype=np.int64); "
-                    "aud = torch.zeros((3, 16), dtype=torch.bfloat16); "
-                    "tokens = [2, 238, 240, 240, 242, 10, 239, 241, 241, 241, 243, 11]; "
-                    "e.generate(c.from_list([tokens], dtype=c.int64), "
-                    "GenerationConfig(max_new_tokens=2, top_k=1, top_p=1.0, temperature=1.0, stop_on_eos=False), "
-                    "pixel_values=[c.from_torch(img)], image_position_ids=[c.from_numpy(pos)], "
-                    "image_bound=[c.from_list([2, 4], dtype=c.int64)], image_req_ids=[0], "
-                    "visual_token_ranges=[2, 4], audio_features=[c.from_torch(aud)], "
-                    "audio_bound=[c.from_list([7, 10], dtype=c.int64)], audio_req_ids=[0]); os._exit(0)"
-                ),
-            ]
-            proc = subprocess.run(
-                cmd, env=env, capture_output=True, text=True, check=True
+
+            # 1) Standalone audio-only trace (no image inputs).
+            audio_only_script = (
+                "import os, torch, infinilm._core as c; "
+                "from infinilm.cache import StaticKVCacheConfig; "
+                "from infinilm.distributed import DistConfig; "
+                "from infinilm.infer_engine import GenerationConfig, InferEngine; "
+                "from infinilm.modeling_utils import load_model_state_dict_by_file; "
+                f"e = InferEngine({str(model_dir)!r}, device=c.device({device_type!r}, 0), "
+                "distributed_config=DistConfig(1), "
+                "cache_config=StaticKVCacheConfig(1, 32), attention_backend='default'); "
+                f"load_model_state_dict_by_file(e, {str(model_dir)!r}, dtype=e.dtype); "
+                "aud = torch.zeros((3, 16), dtype=torch.bfloat16); "
+                "tokens = [2, 239, 241, 241, 241, 243, 11]; "
+                "e.generate(c.from_list([tokens], dtype=c.int64), "
+                "GenerationConfig(max_new_tokens=2, top_k=1, top_p=1.0, temperature=1.0, stop_on_eos=False), "
+                "audio_features=[c.from_torch(aud)], "
+                "audio_bound=[c.from_list([2, 5], dtype=c.int64)], audio_req_ids=[0]); os._exit(0)"
             )
-            assert_device_trace_no_cpu_fallback(
-                proc.stdout + "\n" + proc.stderr,
+            run_device_trace_subprocess(
+                audio_only_script,
+                expected_device=device_type,
+                required_ops=(
+                    "Embedding",
+                    "RmsNorm",
+                    "FusedAddRmsNorm",
+                    "Gemm",
+                    "RotaryEmbedding",
+                    "Softmax",
+                    "Gelu",
+                    "Sigmoid",
+                    "Argmax",
+                ),
+            )
+
+            # 2) Same-request mixed image + audio + text trace.
+            mixed_script = (
+                "import os, numpy as np, torch, infinilm._core as c; "
+                "from infinilm.cache import StaticKVCacheConfig; "
+                "from infinilm.distributed import DistConfig; "
+                "from infinilm.infer_engine import GenerationConfig, InferEngine; "
+                "from infinilm.modeling_utils import load_model_state_dict_by_file; "
+                f"e = InferEngine({str(model_dir)!r}, device=c.device({device_type!r}, 0), "
+                "distributed_config=DistConfig(1), "
+                "cache_config=StaticKVCacheConfig(1, 32), attention_backend='default'); "
+                f"load_model_state_dict_by_file(e, {str(model_dir)!r}, dtype=e.dtype); "
+                "img = torch.zeros((2, 108), dtype=torch.bfloat16); "
+                "pos = np.array([[0, 0], [1, 0]], dtype=np.int64); "
+                "aud = torch.zeros((3, 16), dtype=torch.bfloat16); "
+                "tokens = [2, 238, 240, 240, 242, 10, 239, 241, 241, 241, 243, 11]; "
+                "e.generate(c.from_list([tokens], dtype=c.int64), "
+                "GenerationConfig(max_new_tokens=2, top_k=1, top_p=1.0, temperature=1.0, stop_on_eos=False), "
+                "pixel_values=[c.from_torch(img)], image_position_ids=[c.from_numpy(pos)], "
+                "image_bound=[c.from_list([2, 4], dtype=c.int64)], image_req_ids=[0], "
+                "visual_token_ranges=[2, 4], audio_features=[c.from_torch(aud)], "
+                "audio_bound=[c.from_list([7, 10], dtype=c.int64)], audio_req_ids=[0]); os._exit(0)"
+            )
+            run_device_trace_subprocess(
+                mixed_script,
                 expected_device=device_type,
                 required_ops=(
                     "LayerNorm",
@@ -346,6 +374,192 @@ class TestGemma4UnifiedAudioInfer(unittest.TestCase):
                     "Argmax",
                 ),
             )
+
+    @staticmethod
+    def _make_real_test_audio_and_wav_b64():
+        sr = 16000
+        t = np.arange(int(sr * 1.5), dtype=np.float32) / sr
+        wav = (0.25 * np.sin(2.0 * np.pi * (220.0 + 300.0 * t) * t)).astype(np.float32)
+        pcm = np.clip(np.round(wav * 32767.0), -32768, 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        wav_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        # Return quantized float32 matching the exact WAV PCM payload for HF parity.
+        wav_decoded = pcm.astype(np.float32) / 32768.0
+        return wav_decoded, wav_b64
+
+    @unittest.skipUnless(
+        has_native_infinilm() and os.environ.get("GEMMA4_UNIFIED_MODEL_PATH"),
+        "Set GEMMA4_UNIFIED_MODEL_PATH to run real 12B audio LLM.chat smoke & trace",
+    )
+    def test_real_12b_audio_llm_chat_and_trace(self):
+        from infinilm.llm import LLM, SamplingParams
+
+        model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
+        device_type = detect_test_device()
+        _, wav_b64 = self._make_real_test_audio_and_wav_b64()
+        prompt_text = "Is the pitch in this audio steady or changing? Answer briefly."
+
+        llm = LLM(
+            model_path=model_path,
+            device=device_type,
+            dtype="bfloat16",
+            cache_type="static",
+            max_cache_len=4096,
+            static_cache_capacity=1,
+        )
+        out = llm.chat(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": wav_b64, "format": "wav"},
+                        },
+                        {"type": "text", "text": prompt_text},
+                    ],
+                }
+            ],
+            sampling_params=SamplingParams(
+                max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
+            ),
+        )
+        self.assertGreater(len(out[0].outputs[0].token_ids), 0)
+        del llm
+
+        if device_type != "cpu":
+            script = (
+                "import base64, io, os, wave, numpy as np; "
+                "from infinilm.llm import LLM, SamplingParams; "
+                "sr = 16000; t = np.arange(sr, dtype=np.float32) / sr; "
+                "pcm = (0.25 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16); "
+                "buf = io.BytesIO(); wf = wave.open(buf, 'wb'); "
+                "wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr); "
+                "wf.writeframes(pcm.tobytes()); wf.close(); "
+                "b64 = base64.b64encode(buf.getvalue()).decode('ascii'); "
+                f"llm = LLM(model_path={model_path!r}, device={device_type!r}, dtype='bfloat16', "
+                "cache_type='static', max_cache_len=1024, static_cache_capacity=1); "
+                "llm.chat([{'role': 'user', 'content': [{'type': 'input_audio', "
+                "'input_audio': {'data': b64, 'format': 'wav'}}, "
+                "{'type': 'text', 'text': 'Describe this audio briefly.'}]}], "
+                "sampling_params=SamplingParams(max_tokens=2, temperature=1.0, top_k=1, top_p=1.0)); "
+                "os._exit(0)"
+            )
+            run_device_trace_subprocess(
+                script,
+                expected_device=device_type,
+                required_ops=(
+                    "Embedding",
+                    "RmsNorm",
+                    "FusedAddRmsNorm",
+                    "Gemm",
+                    "RotaryEmbedding",
+                    "Softmax",
+                    "Gelu",
+                    "Sigmoid",
+                    "Argmax",
+                ),
+            )
+
+    @unittest.skipUnless(
+        has_native_infinilm()
+        and os.environ.get("GEMMA4_UNIFIED_MODEL_PATH")
+        and os.environ.get("GEMMA4_UNIFIED_COMPARE_HF") == "1",
+        "Set GEMMA4_UNIFIED_MODEL_PATH and GEMMA4_UNIFIED_COMPARE_HF=1 to run real 12B HF audio alignment",
+    )
+    def test_real_12b_audio_hf_greedy_alignment(self):
+        import gc
+
+        import torch
+        from infinilm.llm import LLM, SamplingParams
+        from transformers import AutoProcessor, Gemma4UnifiedForConditionalGeneration
+
+        model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
+        device_type = detect_test_device()
+        wav, wav_b64 = self._make_real_test_audio_and_wav_b64()
+        prompt_text = "Is the pitch in this audio steady or changing? Answer briefly."
+
+        llm = LLM(
+            model_path=model_path,
+            device=device_type,
+            dtype="bfloat16",
+            cache_type="static",
+            max_cache_len=4096,
+            static_cache_capacity=1,
+        )
+        out = llm.chat(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "audio_url",
+                            "audio_url": {"url": f"data:audio/wav;base64,{wav_b64}"},
+                        },
+                        {"type": "text", "text": prompt_text},
+                    ],
+                }
+            ],
+            sampling_params=SamplingParams(
+                max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
+            ),
+        )
+        inf_ids = list(out[0].outputs[0].token_ids)
+        del llm
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        hf_proc = AutoProcessor.from_pretrained(model_path)
+        hf_device = "cuda" if torch.cuda.is_available() else "cpu"
+        hf_model = (
+            Gemma4UnifiedForConditionalGeneration.from_pretrained(
+                model_path, dtype=torch.bfloat16, use_kernels=False
+            )
+            .to(hf_device)
+            .eval()
+        )
+        txt = hf_proc.apply_chat_template(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "audio"},
+                        {"type": "text", "text": prompt_text},
+                    ],
+                }
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        enc = hf_proc(text=txt, audio=[wav], return_tensors="pt")
+        enc = {
+            k: (
+                v.to(hf_device, dtype=torch.bfloat16)
+                if v.is_floating_point()
+                else v.to(hf_device)
+            )
+            for k, v in enc.items()
+        }
+        with torch.no_grad():
+            gen = hf_model.generate(
+                **enc,
+                max_new_tokens=16,
+                do_sample=False,
+                eos_token_id=[1, 106, 50],
+                suppress_tokens=[258883, 258882],
+            )
+        hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
+        if hf_ids and hf_ids[-1] in (1, 106, 50) and len(inf_ids) == len(hf_ids) - 1:
+            hf_ids = hf_ids[:-1]
+        self.assertEqual(
+            inf_ids, hf_ids, f"Audio greedy mismatch: InfiniLM={inf_ids} vs HF={hf_ids}"
+        )
 
 
 if __name__ == "__main__":

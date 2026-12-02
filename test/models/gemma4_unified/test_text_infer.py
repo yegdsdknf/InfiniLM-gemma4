@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
 from _common import (
-    assert_device_trace_no_cpu_fallback,
     detect_test_device,
     has_native_infinilm,
     make_tiny_unified_config,
+    run_device_trace_subprocess,
     write_synthetic_checkpoint,
 )
 
@@ -336,16 +334,15 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
 
     @unittest.skipUnless(
         has_native_infinilm() and os.environ.get("GEMMA4_UNIFIED_MODEL_PATH"),
-        "Set GEMMA4_UNIFIED_MODEL_PATH to run real 12B HF greedy alignment & trace check",
+        "Set GEMMA4_UNIFIED_MODEL_PATH to run real 12B text smoke & device trace",
     )
-    def test_real_12b_text_greedy_alignment_and_device_residency(self):
+    def test_real_12b_text_smoke_and_trace(self):
         import infinilm._core as infinicore
-        import torch
         from infinilm.cache import StaticKVCacheConfig
         from infinilm.distributed import DistConfig
         from infinilm.infer_engine import GenerationConfig, InferEngine
         from infinilm.modeling_utils import load_model_state_dict_by_file
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoTokenizer
 
         model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
         device_type = detect_test_device()
@@ -361,9 +358,110 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
         )
         load_model_state_dict_by_file(engine, model_path, dtype=engine.dtype)
 
-        infinilm_outputs = []
         for prompt in FIXED_TEXT_PROMPTS:
-            ids = tokenizer.encode(prompt)
+            chat_prompt = tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            ids = tokenizer.encode(chat_prompt, add_special_tokens=False)
+            engine.reset_cache(
+                StaticKVCacheConfig(max_batch_size=1, max_cache_len=4096)
+            )
+            out = engine.generate(
+                infinicore.from_list([ids], dtype=infinicore.int64),
+                GenerationConfig(
+                    max_new_tokens=max_new,
+                    temperature=1.0,
+                    top_k=1,
+                    top_p=1.0,
+                    stop_on_eos=True,
+                ),
+            )
+            gen_ids = [int(t.to_numpy()[0]) for t in out]
+            self.assertGreater(len(gen_ids), 0)
+            for tid in gen_ids:
+                self.assertNotIn(tid, {258883, 258882})
+
+        del engine
+
+        # Device residency trace check on non-CPU accelerator (uses checkout PYTHONPATH).
+        if device_type != "cpu":
+            script = (
+                "import os, infinilm._core as c; "
+                "from infinilm.cache import StaticKVCacheConfig; "
+                "from infinilm.distributed import DistConfig; "
+                "from infinilm.infer_engine import GenerationConfig, InferEngine; "
+                "from infinilm.modeling_utils import load_model_state_dict_by_file; "
+                f"e = InferEngine({model_path!r}, device=c.device({device_type!r}, 0), "
+                "distributed_config=DistConfig(1), "
+                "cache_config=StaticKVCacheConfig(1, 256), attention_backend='default'); "
+                f"load_model_state_dict_by_file(e, {model_path!r}, dtype=e.dtype); "
+                "e.generate(c.from_list([[2, 10, 20]], dtype=c.int64), "
+                "GenerationConfig(max_new_tokens=2, top_k=1, top_p=1.0, temperature=1.0)); "
+                "os._exit(0)"
+            )
+            run_device_trace_subprocess(
+                script,
+                expected_device=device_type,
+                required_ops=(
+                    "Embedding",
+                    "RmsNorm",
+                    "FusedAddRmsNorm",
+                    "Gemm",
+                    "RotaryEmbedding",
+                    "Softmax",
+                    "Gelu",
+                    "Sigmoid",
+                    "Argmax",
+                ),
+            )
+
+    @unittest.skipUnless(
+        has_native_infinilm()
+        and os.environ.get("GEMMA4_UNIFIED_MODEL_PATH")
+        and os.environ.get("GEMMA4_UNIFIED_COMPARE_HF") == "1",
+        "Set GEMMA4_UNIFIED_MODEL_PATH and GEMMA4_UNIFIED_COMPARE_HF=1 to run real 12B HF text alignment",
+    )
+    def test_real_12b_text_hf_greedy_alignment(self):
+        import gc
+
+        import infinilm._core as infinicore
+        import torch
+        from infinilm.cache import StaticKVCacheConfig
+        from infinilm.distributed import DistConfig
+        from infinilm.infer_engine import GenerationConfig, InferEngine
+        from infinilm.modeling_utils import load_model_state_dict_by_file
+        from transformers import AutoTokenizer, Gemma4UnifiedForConditionalGeneration
+
+        model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
+        device_type = detect_test_device()
+        max_new = int(os.environ.get("GEMMA4_UNIFIED_TEXT_MAX_NEW", "16"))
+
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
+        chat_prompts = [
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": p}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for p in FIXED_TEXT_PROMPTS
+        ]
+        encoded_prompts = [
+            tokenizer.encode(cp, add_special_tokens=False) for cp in chat_prompts
+        ]
+
+        engine = InferEngine(
+            model_path,
+            device=infinicore.device(device_type, 0),
+            distributed_config=DistConfig(1),
+            cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=4096),
+            attention_backend="default",
+        )
+        load_model_state_dict_by_file(engine, model_path, dtype=engine.dtype)
+
+        infinilm_outputs = []
+        for ids in encoded_prompts:
             engine.reset_cache(
                 StaticKVCacheConfig(max_batch_size=1, max_cache_len=4096)
             )
@@ -379,55 +477,35 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
             )
             infinilm_outputs.append([int(t.to_numpy()[0]) for t in out])
 
-        if os.environ.get("GEMMA4_UNIFIED_COMPARE_HF", "0") == "1":
-            hf_model = AutoModelForCausalLM.from_pretrained(
-                model_path, torch_dtype=torch.bfloat16, device_map="auto"
-            )
-            hf_model.eval()
-            for idx, prompt in enumerate(FIXED_TEXT_PROMPTS):
-                enc = tokenizer(prompt, return_tensors="pt").to(hf_model.device)
-                with torch.no_grad():
-                    gen = hf_model.generate(
-                        **enc,
-                        max_new_tokens=max_new,
-                        do_sample=False,
-                        eos_token_id=[1, 106, 50],
-                        suppress_tokens=[258883, 258882],
-                    )
-                hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
-                self.assertEqual(
-                    infinilm_outputs[idx],
-                    hf_ids,
-                    f"Prompt {idx} greedy mismatch: InfiniLM={infinilm_outputs[idx]} vs HF={hf_ids}",
-                )
+        # Release InfiniLM 12B VRAM before loading HF 12B on single-card 64GB devices.
+        del engine
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-        # Device residency trace check on non-CPU accelerator.
-        if device_type != "cpu":
-            env = dict(os.environ)
-            env["INFINI_OPS_TRACE_CALLS"] = "1"
-            cmd = [
-                sys.executable,
-                "-c",
-                (
-                    "import os, infinilm._core as c; "
-                    "from infinilm.cache import StaticKVCacheConfig; "
-                    "from infinilm.distributed import DistConfig; "
-                    "from infinilm.infer_engine import GenerationConfig, InferEngine; "
-                    "from infinilm.modeling_utils import load_model_state_dict_by_file; "
-                    f"e = InferEngine({model_path!r}, device=c.device({device_type!r}, 0), "
-                    "distributed_config=DistConfig(1), "
-                    "cache_config=StaticKVCacheConfig(1, 256), attention_backend='default'); "
-                    f"load_model_state_dict_by_file(e, {model_path!r}, dtype=e.dtype); "
-                    "e.generate(c.from_list([[2, 10, 20]], dtype=c.int64), "
-                    "GenerationConfig(max_new_tokens=2, top_k=1, top_p=1.0, temperature=1.0)); "
-                    "os._exit(0)"
-                ),
-            ]
-            proc = subprocess.run(
-                cmd, env=env, capture_output=True, text=True, check=True
+        hf_device = "cuda" if torch.cuda.is_available() else "cpu"
+        hf_model = (
+            Gemma4UnifiedForConditionalGeneration.from_pretrained(
+                model_path, dtype=torch.bfloat16, use_kernels=False
             )
-            assert_device_trace_no_cpu_fallback(
-                proc.stdout + "\n" + proc.stderr, expected_device=device_type
+            .to(hf_device)
+            .eval()
+        )
+        for idx, ids in enumerate(encoded_prompts):
+            input_ids = torch.tensor([ids], dtype=torch.long, device=hf_device)
+            with torch.no_grad():
+                gen = hf_model.generate(
+                    input_ids=input_ids,
+                    max_new_tokens=max_new,
+                    do_sample=False,
+                    eos_token_id=[1, 106, 50],
+                    suppress_tokens=[258883, 258882],
+                )
+            hf_ids = gen[0, len(ids) :].tolist()
+            self.assertEqual(
+                infinilm_outputs[idx],
+                hf_ids,
+                f"Prompt {idx} greedy mismatch: InfiniLM={infinilm_outputs[idx]} vs HF={hf_ids}",
             )
 
 

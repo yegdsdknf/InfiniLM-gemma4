@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
 from _common import (
-    assert_device_trace_no_cpu_fallback,
     detect_test_device,
     has_native_infinilm,
     make_tiny_unified_config,
+    run_device_trace_subprocess,
     write_synthetic_checkpoint,
 )
 
@@ -178,7 +178,11 @@ class TestGemma4UnifiedImageInfer(unittest.TestCase):
         "Native gemma4_unified forward requires accelerator Slot 0 providers (e.g. metax)",
     )
     def test_long_visual_block_respects_sliding_window_lower_bound(self):
-        """A visual block longer than sliding_window must still mask k <= q - sliding_window."""
+        """Verify asymmetric vision mask:
+        - Sliding layer: bidirectional within the visual block (q=2 sees future k=4),
+          while STILL enforcing k > q - sliding_window (q=6 cannot see out-of-window k=1).
+        - Full layer: strictly causal even inside the same visual block (q=2 cannot see future k=4).
+        """
         import infinilm._core as infinicore
         from infinilm.cache import StaticKVCacheConfig
         from infinilm.distributed import DistConfig
@@ -186,102 +190,121 @@ class TestGemma4UnifiedImageInfer(unittest.TestCase):
         from infinilm.modeling_utils import load_model_state_dict_by_file
 
         device_type = detect_test_device()
-        # Single sliding layer with sliding_window=4 and a 6-token visual block [1, 7).
-        # At the last token q=6 (end of visual block), k=1 and k=2 satisfy k <= q - 4,
-        # so perturbing visual patch 0 (at k=1) MUST NOT change logits at q=6!
-        cfg = make_tiny_unified_config(
-            num_layers=1,
-            sliding_window=4,
-            tie_word_embeddings=True,
-        )
-        cfg["text_config"]["layer_types"] = ["sliding_attention"]
-        with tempfile.TemporaryDirectory() as tmpdir:
-            model_dir = Path(tmpdir)
-            write_synthetic_checkpoint(model_dir, cfg, sharded=False)
-            engine = InferEngine(
-                str(model_dir),
-                device=infinicore.device(device_type, 0),
-                distributed_config=DistConfig(1),
-                cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=32),
-                attention_backend="default",
+        rng = np.random.default_rng(19)
+        img_a = rng.standard_normal((6, 108)).astype(np.float32)
+        # Use directional (non-constant) perturbations so LayerNorm (patch_ln1)
+        # does not cancel the change via shift/scale invariance.
+        img_b = img_a.copy()
+        img_b[0] = (
+            -img_a[0] + rng.standard_normal(108).astype(np.float32) * 3.0
+        )  # Perturb k=1 (outside sliding_window=4 of q=6 since 6 - 1 = 5 >= 4)
+        img_c = img_a.copy()
+        img_c[3] = (
+            -img_a[3] + rng.standard_normal(108).astype(np.float32) * 3.0
+        )  # Perturb k=4 (future to q=2 inside block; within sliding_window of q=6)
+        pos = np.array([[i, 0] for i in range(6)], dtype=np.int64)
+        tokens = [2, 240, 240, 240, 240, 240, 240]
+
+        def eval_single_layer(layer_type: str):
+            cfg = make_tiny_unified_config(
+                num_layers=1,
+                sliding_window=4,
+                tie_word_embeddings=True,
             )
-            load_model_state_dict_by_file(engine, str(model_dir), dtype=engine.dtype)
-
-            rng = np.random.default_rng(19)
-            img_a = rng.standard_normal((6, 108)).astype(np.float32)
-            # Use directional (non-constant) perturbations so LayerNorm (patch_ln1)
-            # does not cancel the change via shift/scale invariance.
-            img_b = img_a.copy()
-            img_b[0] = (
-                -img_a[0] + rng.standard_normal(108).astype(np.float32) * 3.0
-            )  # Perturb k=1 (outside window of q=6 since 6 - 1 = 5 >= 4)
-            img_c = img_a.copy()
-            img_c[3] = (
-                -img_a[3] + rng.standard_normal(108).astype(np.float32) * 3.0
-            )  # Perturb k=4 (inside window of q=6 since 6 - 4 = 2 < 4)
-            pos = np.array([[i, 0] for i in range(6)], dtype=np.int64)
-            tokens = [2, 240, 240, 240, 240, 240, 240]
-
-            def run_logits(img_arr):
-                engine.reset_cache(
-                    StaticKVCacheConfig(max_batch_size=1, max_cache_len=32)
+            cfg["text_config"]["layer_types"] = [layer_type]
+            with tempfile.TemporaryDirectory() as tmpdir:
+                model_dir = Path(tmpdir)
+                write_synthetic_checkpoint(model_dir, cfg, sharded=False, seed=42)
+                engine = InferEngine(
+                    str(model_dir),
+                    device=infinicore.device(device_type, 0),
+                    distributed_config=DistConfig(1),
+                    cache_config=StaticKVCacheConfig(
+                        max_batch_size=1, max_cache_len=32
+                    ),
+                    attention_backend="default",
                 )
-                out = engine.forward_raw(
-                    infinicore.from_list([tokens], dtype=infinicore.int64),
-                    position_ids=infinicore.from_list(
-                        [list(range(len(tokens)))], dtype=infinicore.int64
-                    ),
-                    past_kv_lengths=infinicore.from_list([0], dtype=infinicore.int32),
-                    total_kv_lengths=infinicore.from_list(
-                        [len(tokens)], dtype=infinicore.int32
-                    ),
-                    input_offsets=infinicore.from_list(
-                        [0, len(tokens)], dtype=infinicore.int32
-                    ),
-                    cu_seqlens=infinicore.from_list(
-                        [0, len(tokens)], dtype=infinicore.int32
-                    ),
-                    pixel_values=[infinicore.from_numpy(img_arr)],
-                    image_position_ids=[infinicore.from_numpy(pos)],
-                    image_bound=[infinicore.from_list([1, 7], dtype=infinicore.int64)],
-                    image_req_ids=[0],
-                    visual_token_ranges=[1, 7],
-                    sample_all_positions=False,
-                    top_k=1,
-                    top_p=1.0,
-                    temperature=1.0,
+                load_model_state_dict_by_file(
+                    engine, str(model_dir), dtype=engine.dtype
                 )
-                return out["logits"].to_numpy()
 
-            logits_a = run_logits(img_a)
-            logits_b = run_logits(img_b)
-            logits_c = run_logits(img_c)
-
-            suppressed = set(cfg["suppress_tokens"])
-            vocab_size = logits_a.shape[-1]
-            valid_mask = np.array(
-                [i not in suppressed for i in range(vocab_size)], dtype=bool
-            )
-            for logits in (logits_a, logits_b, logits_c):
-                self.assertTrue(np.all(np.isfinite(logits[..., valid_mask])))
-                self.assertTrue(np.all(np.isneginf(logits[..., ~valid_mask])))
-
-            # k=1 MUST be masked from q=6 despite sharing the same visual block!
-            np.testing.assert_allclose(
-                logits_a[..., valid_mask],
-                logits_b[..., valid_mask],
-                rtol=1e-5,
-                atol=1e-5,
-            )
-            # k=4 MUST remain visible from q=6!
-            self.assertGreater(
-                float(
-                    np.max(
-                        np.abs(logits_a[..., valid_mask] - logits_c[..., valid_mask])
+                def run_all_logits(eng, img_arr):
+                    eng.reset_cache(
+                        StaticKVCacheConfig(max_batch_size=1, max_cache_len=32)
                     )
-                ),
-                1e-4,
-            )
+                    out = eng.forward_raw(
+                        infinicore.from_list([tokens], dtype=infinicore.int64),
+                        position_ids=infinicore.from_list(
+                            [list(range(len(tokens)))], dtype=infinicore.int64
+                        ),
+                        past_kv_lengths=infinicore.from_list(
+                            [0], dtype=infinicore.int32
+                        ),
+                        total_kv_lengths=infinicore.from_list(
+                            [len(tokens)], dtype=infinicore.int32
+                        ),
+                        input_offsets=infinicore.from_list(
+                            [0, len(tokens)], dtype=infinicore.int32
+                        ),
+                        cu_seqlens=infinicore.from_list(
+                            [0, len(tokens)], dtype=infinicore.int32
+                        ),
+                        pixel_values=[infinicore.from_numpy(img_arr)],
+                        image_position_ids=[infinicore.from_numpy(pos)],
+                        image_bound=[
+                            infinicore.from_list([1, 7], dtype=infinicore.int64)
+                        ],
+                        image_req_ids=[0],
+                        visual_token_ranges=[1, 7],
+                        sample_all_positions=True,
+                        top_k=1,
+                        top_p=1.0,
+                        temperature=1.0,
+                    )
+                    return out["logits"].to_numpy()
+
+                res = (
+                    run_all_logits(engine, img_a),
+                    run_all_logits(engine, img_b),
+                    run_all_logits(engine, img_c),
+                    cfg,
+                )
+                del engine
+                return res
+
+        # 1) Sliding layer: bidirectional within block AND respects sliding lower bound.
+        s_a, s_b, s_c, s_cfg = eval_single_layer("sliding_attention")
+        suppressed = set(s_cfg["suppress_tokens"])
+        vocab_size = s_a.shape[-1]
+        valid_mask = np.array(
+            [i not in suppressed for i in range(vocab_size)], dtype=bool
+        )
+        for logits in (s_a, s_b, s_c):
+            self.assertEqual(logits.shape[:2], (1, len(tokens)))
+            self.assertTrue(np.all(np.isfinite(logits[..., valid_mask])))
+            self.assertTrue(np.all(np.isneginf(logits[..., ~valid_mask])))
+
+        # Out-of-window k=1 MUST be masked from q=6 despite sharing the visual block.
+        np.testing.assert_allclose(
+            s_a[:, 6, valid_mask], s_b[:, 6, valid_mask], rtol=1e-5, atol=1e-5
+        )
+        # In-window k=4 MUST remain visible from q=6.
+        self.assertGreater(
+            float(np.max(np.abs(s_a[:, 6, valid_mask] - s_c[:, 6, valid_mask]))),
+            1e-4,
+        )
+        # Future k=4 MUST be visible from earlier q=2 within the same visual block
+        # (fails immediately if sliding vision attention degrades to pure causal!).
+        self.assertGreater(
+            float(np.max(np.abs(s_a[:, 2, valid_mask] - s_c[:, 2, valid_mask]))),
+            1e-4,
+        )
+
+        # 2) Full layer: strictly causal even inside the same visual block.
+        f_a, _, f_c, _ = eval_single_layer("full_attention")
+        np.testing.assert_allclose(
+            f_a[:, 2, valid_mask], f_c[:, 2, valid_mask], rtol=1e-5, atol=1e-5
+        )
 
     @unittest.skipUnless(
         has_native_infinilm() and detect_test_device() != "cpu",
@@ -293,35 +316,26 @@ class TestGemma4UnifiedImageInfer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             model_dir = Path(tmpdir)
             write_synthetic_checkpoint(model_dir, cfg, sharded=False)
-            env = dict(os.environ)
-            env["INFINI_OPS_TRACE_CALLS"] = "1"
-            cmd = [
-                sys.executable,
-                "-c",
-                (
-                    "import os, numpy as np, torch, infinilm._core as c; "
-                    "from infinilm.cache import StaticKVCacheConfig; "
-                    "from infinilm.distributed import DistConfig; "
-                    "from infinilm.infer_engine import GenerationConfig, InferEngine; "
-                    "from infinilm.modeling_utils import load_model_state_dict_by_file; "
-                    f"e = InferEngine({str(model_dir)!r}, device=c.device({device_type!r}, 0), "
-                    "distributed_config=DistConfig(1), "
-                    "cache_config=StaticKVCacheConfig(1, 32), attention_backend='default'); "
-                    f"load_model_state_dict_by_file(e, {str(model_dir)!r}, dtype=e.dtype); "
-                    "img = torch.zeros((2, 108), dtype=torch.bfloat16); "
-                    "pos = np.array([[0, 0], [1, 0]], dtype=np.int64); "
-                    "e.generate(c.from_list([[2, 238, 240, 240, 242, 10]], dtype=c.int64), "
-                    "GenerationConfig(max_new_tokens=2, top_k=1, top_p=1.0, temperature=1.0, stop_on_eos=False), "
-                    "pixel_values=[c.from_torch(img)], image_position_ids=[c.from_numpy(pos)], "
-                    "image_bound=[c.from_list([2, 4], dtype=c.int64)], image_req_ids=[0], "
-                    "visual_token_ranges=[2, 4]); os._exit(0)"
-                ),
-            ]
-            proc = subprocess.run(
-                cmd, env=env, capture_output=True, text=True, check=True
+            script = (
+                "import os, numpy as np, torch, infinilm._core as c; "
+                "from infinilm.cache import StaticKVCacheConfig; "
+                "from infinilm.distributed import DistConfig; "
+                "from infinilm.infer_engine import GenerationConfig, InferEngine; "
+                "from infinilm.modeling_utils import load_model_state_dict_by_file; "
+                f"e = InferEngine({str(model_dir)!r}, device=c.device({device_type!r}, 0), "
+                "distributed_config=DistConfig(1), "
+                "cache_config=StaticKVCacheConfig(1, 32), attention_backend='default'); "
+                f"load_model_state_dict_by_file(e, {str(model_dir)!r}, dtype=e.dtype); "
+                "img = torch.zeros((2, 108), dtype=torch.bfloat16); "
+                "pos = np.array([[0, 0], [1, 0]], dtype=np.int64); "
+                "e.generate(c.from_list([[2, 238, 240, 240, 242, 10]], dtype=c.int64), "
+                "GenerationConfig(max_new_tokens=2, top_k=1, top_p=1.0, temperature=1.0, stop_on_eos=False), "
+                "pixel_values=[c.from_torch(img)], image_position_ids=[c.from_numpy(pos)], "
+                "image_bound=[c.from_list([2, 4], dtype=c.int64)], image_req_ids=[0], "
+                "visual_token_ranges=[2, 4]); os._exit(0)"
             )
-            assert_device_trace_no_cpu_fallback(
-                proc.stdout + "\n" + proc.stderr,
+            run_device_trace_subprocess(
+                script,
                 expected_device=device_type,
                 required_ops=(
                     "LayerNorm",
@@ -336,6 +350,185 @@ class TestGemma4UnifiedImageInfer(unittest.TestCase):
                     "Argmax",
                 ),
             )
+
+    @staticmethod
+    def _make_real_test_image_and_uri():
+        from PIL import Image, ImageDraw
+
+        im = Image.new("RGB", (384, 256), (20, 60, 220))
+        ImageDraw.Draw(im).rectangle([110, 50, 274, 206], fill=(235, 30, 30))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(
+            "ascii"
+        )
+        return im, uri
+
+    @unittest.skipUnless(
+        has_native_infinilm() and os.environ.get("GEMMA4_UNIFIED_MODEL_PATH"),
+        "Set GEMMA4_UNIFIED_MODEL_PATH to run real 12B image LLM.chat smoke & trace",
+    )
+    def test_real_12b_image_llm_chat_and_trace(self):
+        from infinilm.llm import LLM, SamplingParams
+
+        model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
+        device_type = detect_test_device()
+        _, img_uri = self._make_real_test_image_and_uri()
+        prompt_text = (
+            "What colors and shape are in this image? Answer in one short sentence."
+        )
+
+        llm = LLM(
+            model_path=model_path,
+            device=device_type,
+            dtype="bfloat16",
+            cache_type="static",
+            max_cache_len=4096,
+            static_cache_capacity=1,
+        )
+        out = llm.chat(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": img_uri}},
+                        {"type": "text", "text": prompt_text},
+                    ],
+                }
+            ],
+            sampling_params=SamplingParams(
+                max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
+            ),
+        )
+        self.assertGreater(len(out[0].outputs[0].token_ids), 0)
+        del llm
+
+        if device_type != "cpu":
+            script = (
+                "import base64, io, os; "
+                "from PIL import Image, ImageDraw; "
+                "from infinilm.llm import LLM, SamplingParams; "
+                "im = Image.new('RGB', (384, 256), (20, 60, 220)); "
+                "ImageDraw.Draw(im).rectangle([110, 50, 274, 206], fill=(235, 30, 30)); "
+                "buf = io.BytesIO(); im.save(buf, format='PNG'); "
+                "uri = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii'); "
+                f"llm = LLM(model_path={model_path!r}, device={device_type!r}, dtype='bfloat16', "
+                "cache_type='static', max_cache_len=1024, static_cache_capacity=1); "
+                "llm.chat([{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': uri}}, "
+                "{'type': 'text', 'text': 'Describe colors briefly.'}]}], "
+                "sampling_params=SamplingParams(max_tokens=2, temperature=1.0, top_k=1, top_p=1.0)); "
+                "os._exit(0)"
+            )
+            run_device_trace_subprocess(
+                script,
+                expected_device=device_type,
+                required_ops=(
+                    "LayerNorm",
+                    "Embedding",
+                    "RmsNorm",
+                    "FusedAddRmsNorm",
+                    "Gemm",
+                    "RotaryEmbedding",
+                    "Softmax",
+                    "Gelu",
+                    "Sigmoid",
+                    "Argmax",
+                ),
+            )
+
+    @unittest.skipUnless(
+        has_native_infinilm()
+        and os.environ.get("GEMMA4_UNIFIED_MODEL_PATH")
+        and os.environ.get("GEMMA4_UNIFIED_COMPARE_HF") == "1",
+        "Set GEMMA4_UNIFIED_MODEL_PATH and GEMMA4_UNIFIED_COMPARE_HF=1 to run real 12B HF image alignment",
+    )
+    def test_real_12b_image_hf_greedy_alignment(self):
+        import gc
+
+        import torch
+        from infinilm.llm import LLM, SamplingParams
+        from transformers import AutoProcessor, Gemma4UnifiedForConditionalGeneration
+
+        model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
+        device_type = detect_test_device()
+        im, img_uri = self._make_real_test_image_and_uri()
+        prompt_text = (
+            "What colors and shape are in this image? Answer in one short sentence."
+        )
+
+        llm = LLM(
+            model_path=model_path,
+            device=device_type,
+            dtype="bfloat16",
+            cache_type="static",
+            max_cache_len=4096,
+            static_cache_capacity=1,
+        )
+        out = llm.chat(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": img_uri}},
+                        {"type": "text", "text": prompt_text},
+                    ],
+                }
+            ],
+            sampling_params=SamplingParams(
+                max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
+            ),
+        )
+        inf_ids = list(out[0].outputs[0].token_ids)
+        del llm
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        hf_proc = AutoProcessor.from_pretrained(model_path)
+        hf_device = "cuda" if torch.cuda.is_available() else "cpu"
+        hf_model = (
+            Gemma4UnifiedForConditionalGeneration.from_pretrained(
+                model_path, dtype=torch.bfloat16, use_kernels=False
+            )
+            .to(hf_device)
+            .eval()
+        )
+        txt = hf_proc.apply_chat_template(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image"},
+                        {"type": "text", "text": prompt_text},
+                    ],
+                }
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        enc = hf_proc(text=txt, images=[im], return_tensors="pt")
+        enc = {
+            k: (
+                v.to(hf_device, dtype=torch.bfloat16)
+                if v.is_floating_point()
+                else v.to(hf_device)
+            )
+            for k, v in enc.items()
+        }
+        with torch.no_grad():
+            gen = hf_model.generate(
+                **enc,
+                max_new_tokens=16,
+                do_sample=False,
+                eos_token_id=[1, 106, 50],
+                suppress_tokens=[258883, 258882],
+            )
+        hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
+        if hf_ids and hf_ids[-1] in (1, 106, 50) and len(inf_ids) == len(hf_ids) - 1:
+            hf_ids = hf_ids[:-1]
+        self.assertEqual(
+            inf_ids, hf_ids, f"Image greedy mismatch: InfiniLM={inf_ids} vs HF={hf_ids}"
+        )
 
 
 if __name__ == "__main__":
