@@ -131,6 +131,11 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
             def get_total_length(self):
                 return len(self.prompt_token_ids) + len(self.generated_token_ids)
 
+        def _to_list(tensor):
+            if hasattr(tensor, "to_numpy"):
+                return tensor.to_numpy().tolist()
+            return tensor.arr.tolist()
+
         with patch.dict("sys.modules", {"infinilm._core": fake_ic}):
             # 1) Prefill of 4 tokens
             req = _FakeReq([2, 10, 11, 12])
@@ -143,9 +148,9 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
                 cache_row_length=64,
             )
             mi_pre = proc.build_model_inputs(so_pre)
-            self.assertEqual(mi_pre["past_kv_lengths"].arr.tolist(), [0])
-            self.assertEqual(mi_pre["total_kv_lengths"].arr.tolist(), [4])
-            self.assertEqual(mi_pre["position_ids"].arr.tolist(), [[0, 1, 2, 3]])
+            self.assertEqual(_to_list(mi_pre["past_kv_lengths"]), [0])
+            self.assertEqual(_to_list(mi_pre["total_kv_lengths"]), [4])
+            self.assertEqual(_to_list(mi_pre["position_ids"]), [[0, 1, 2, 3]])
             self.assertIsNone(mi_pre["block_tables"])
 
             # 2) Decode step 1 after 1 generated token (total=5): MUST have past=[4], total=[5], pos=[[4]]
@@ -159,10 +164,10 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
                 cache_row_length=64,
             )
             mi_dec1 = proc.build_model_inputs(so_dec1)
-            self.assertEqual(mi_dec1["input_ids"].arr.tolist(), [[99]])
-            self.assertEqual(mi_dec1["position_ids"].arr.tolist(), [[4]])
-            self.assertEqual(mi_dec1["past_kv_lengths"].arr.tolist(), [4])
-            self.assertEqual(mi_dec1["total_kv_lengths"].arr.tolist(), [5])
+            self.assertEqual(_to_list(mi_dec1["input_ids"]), [[99]])
+            self.assertEqual(_to_list(mi_dec1["position_ids"]), [[4]])
+            self.assertEqual(_to_list(mi_dec1["past_kv_lengths"]), [4])
+            self.assertEqual(_to_list(mi_dec1["total_kv_lengths"]), [5])
 
             # 3) Decode step 2 (total=6) on non-zero physical_row with cache_capacity=2
             req.generated_token_ids.append(100)
@@ -175,10 +180,10 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
                 cache_row_length=64,
             )
             mi_dec2 = proc.build_model_inputs(so_dec2)
-            self.assertEqual(mi_dec2["past_kv_lengths"].arr.tolist(), [5])
-            self.assertEqual(mi_dec2["total_kv_lengths"].arr.tolist(), [6])
-            self.assertEqual(mi_dec2["block_tables"].arr.tolist(), [[1]])
-            self.assertEqual(mi_dec2["slot_mapping"].arr.tolist(), [64 + 5])
+            self.assertEqual(_to_list(mi_dec2["past_kv_lengths"]), [5])
+            self.assertEqual(_to_list(mi_dec2["total_kv_lengths"]), [6])
+            self.assertEqual(_to_list(mi_dec2["block_tables"]), [[1]])
+            self.assertEqual(_to_list(mi_dec2["slot_mapping"]), [64 + 5])
 
             # 4) Prefill with prefix_hit_len=2
             req2 = _FakeReq([2, 10, 13, 14])
@@ -191,10 +196,10 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
                 cache_row_length=64,
             )
             mi_hit = proc.build_model_inputs(so_hit)
-            self.assertEqual(mi_hit["input_ids"].arr.tolist(), [[13, 14]])
-            self.assertEqual(mi_hit["position_ids"].arr.tolist(), [[2, 3]])
-            self.assertEqual(mi_hit["past_kv_lengths"].arr.tolist(), [2])
-            self.assertEqual(mi_hit["total_kv_lengths"].arr.tolist(), [4])
+            self.assertEqual(_to_list(mi_hit["input_ids"]), [[13, 14]])
+            self.assertEqual(_to_list(mi_hit["position_ids"]), [[2, 3]])
+            self.assertEqual(_to_list(mi_hit["past_kv_lengths"]), [2])
+            self.assertEqual(_to_list(mi_hit["total_kv_lengths"]), [4])
 
     @unittest.skipUnless(
         has_native_infinilm() and detect_test_device() != "cpu",

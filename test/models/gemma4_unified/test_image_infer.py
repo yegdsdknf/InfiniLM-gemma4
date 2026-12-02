@@ -190,7 +190,7 @@ class TestGemma4UnifiedImageInfer(unittest.TestCase):
         # At the last token q=6 (end of visual block), k=1 and k=2 satisfy k <= q - 4,
         # so perturbing visual patch 0 (at k=1) MUST NOT change logits at q=6!
         cfg = make_tiny_unified_config(
-            num_hidden_layers=1,
+            num_layers=1,
             sliding_window=4,
             tie_word_embeddings=True,
         )
