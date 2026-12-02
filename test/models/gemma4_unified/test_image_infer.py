@@ -209,10 +209,16 @@ class TestGemma4UnifiedImageInfer(unittest.TestCase):
 
             rng = np.random.default_rng(19)
             img_a = rng.standard_normal((6, 108)).astype(np.float32)
+            # Use directional (non-constant) perturbations so LayerNorm (patch_ln1)
+            # does not cancel the change via shift/scale invariance.
             img_b = img_a.copy()
-            img_b[0] += 50.0  # Perturb k=1 (outside window of q=6 since 6 - 1 = 5 >= 4)
+            img_b[0] = (
+                -img_a[0] + rng.standard_normal(108).astype(np.float32) * 3.0
+            )  # Perturb k=1 (outside window of q=6 since 6 - 1 = 5 >= 4)
             img_c = img_a.copy()
-            img_c[3] += 50.0  # Perturb k=4 (inside window of q=6 since 6 - 4 = 2 < 4)
+            img_c[3] = (
+                -img_a[3] + rng.standard_normal(108).astype(np.float32) * 3.0
+            )  # Perturb k=4 (inside window of q=6 since 6 - 4 = 2 < 4)
             pos = np.array([[i, 0] for i in range(6)], dtype=np.int64)
             tokens = [2, 240, 240, 240, 240, 240, 240]
 
