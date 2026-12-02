@@ -26,8 +26,7 @@ public:
                        backends::AttentionBackend attention_backend);
 
     infinilm::runtime::Tensor forward(const infinilm::InfinilmModel::Input &input,
-                                      global_state::ForwardContext &forward_context,
-                                      bool slice_last_token_before_norm = false) const;
+                                      global_state::ForwardContext &forward_context) const;
 
     const std::shared_ptr<Gemma4UnifiedTextModel> &language_model() const { return language_model_; }
 

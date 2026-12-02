@@ -7,6 +7,16 @@ from typing import List, Union
 from PIL import Image
 
 
+def _reject_remote_media_url(source):
+    if isinstance(source, str) and source.strip().lower().startswith(
+        ("http://", "https://")
+    ):
+        raise ValueError(
+            "Remote HTTP(S) media URLs are not supported; pass a local file path, "
+            "data: URI, base64 payload, or predecoded object."
+        )
+
+
 def _load_audio(audio_source):
     if isinstance(audio_source, dict):
         if "url" in audio_source:
@@ -15,6 +25,7 @@ def _load_audio(audio_source):
             audio_source = audio_source["path"]
         elif "data" in audio_source:
             raw_data = audio_source["data"]
+            _reject_remote_media_url(raw_data)
             if isinstance(raw_data, (bytes, bytearray)):
                 audio_data = bytes(raw_data)
             else:
@@ -29,6 +40,7 @@ def _load_audio(audio_source):
                 "Unsupported audio payload dict (expected 'url', 'path', or 'data')."
             )
 
+    _reject_remote_media_url(audio_source)
     if isinstance(audio_source, str) and audio_source.startswith("data:audio/"):
         try:
             _, encoded = audio_source.split(",", 1)
@@ -54,6 +66,7 @@ def _load_image(image_source):
     if isinstance(image_source, dict):
         image_source = image_source.get("url", image_source.get("path", image_source))
 
+    _reject_remote_media_url(image_source)
     if isinstance(image_source, Image.Image):
         return image_source.convert("RGB"), f"predecoded_image:{id(image_source)}"
 

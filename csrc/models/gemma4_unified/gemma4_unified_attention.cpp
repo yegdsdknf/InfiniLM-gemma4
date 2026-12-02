@@ -44,7 +44,6 @@ size_t read_first_i32_length(infinilm::runtime::Runtime &runtime,
         std::memcpy(&value, tensor->data(), sizeof(value));
     } else if (tensor->device() == runtime.device()) {
         runtime.memcpyD2H(&value, tensor->data(), sizeof(value));
-        runtime.syncStream();
     } else {
         throw std::invalid_argument(std::string("Gemma4UnifiedAttention ") + name + " belongs to another device");
     }
@@ -55,6 +54,71 @@ size_t read_first_i32_length(infinilm::runtime::Runtime &runtime,
 }
 
 } // namespace
+
+Gemma4UnifiedAttentionInputs prepare_gemma4_unified_attention_inputs(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &position_ids,
+    size_t seq_len,
+    size_t max_position_embeddings,
+    const global_state::AttentionMetadata &attn_meta) {
+    using infinilm::runtime::DataType;
+    using infinilm::runtime::Device;
+    using infinilm::runtime::Tensor;
+
+    if (seq_len == 0) {
+        throw std::invalid_argument("Gemma4Unified requires a nonempty sequence");
+    }
+    if (!position_ids || position_ids->dtype() != DataType::kInt64) {
+        throw std::invalid_argument("Gemma4Unified position_ids must have dtype int64");
+    }
+    const bool flat = position_ids->ndim() == 1 && position_ids->size(0) == seq_len;
+    const bool row = position_ids->ndim() == 2 && position_ids->size(0) == 1
+                  && position_ids->size(1) == seq_len;
+    if (!flat && !row) {
+        throw std::invalid_argument("Gemma4Unified position_ids must have shape [seq_len] or [1, seq_len]");
+    }
+    const bool on_cpu = position_ids->device().type() == Device::Type::kCpu;
+    if (!on_cpu && position_ids->device() != runtime.device()) {
+        throw std::invalid_argument("Gemma4Unified position_ids belong to another device");
+    }
+
+    auto positions = on_cpu && position_ids->device() != runtime.device()
+                       ? position_ids->contiguous()
+                       : position_ids->contiguous(runtime);
+    if (flat) {
+        positions = positions->view({1, seq_len});
+    }
+
+    std::vector<int64_t> host_positions(seq_len);
+    const size_t bytes = seq_len * sizeof(int64_t);
+    if (on_cpu) {
+        std::memcpy(host_positions.data(), positions->data(), bytes);
+    } else {
+        // Runtime::memcpyD2H synchronizes its stream before returning.
+        runtime.memcpyD2H(host_positions.data(), positions->data(), bytes);
+    }
+    int64_t max_pos = 0;
+    for (const int64_t pos : host_positions) {
+        if (pos < 0 || pos >= static_cast<int64_t>(max_position_embeddings)) {
+            throw std::invalid_argument("Gemma4Unified position_ids must be in [0, max_position_embeddings)");
+        }
+        max_pos = std::max(max_pos, pos);
+    }
+
+    const size_t cache_pos = read_first_i32_length(
+        runtime, attn_meta.first_past_sequence_length, attn_meta.past_sequence_lengths, "past_sequence_lengths");
+    const size_t total_seq_len = read_first_i32_length(
+        runtime, attn_meta.first_total_sequence_length, attn_meta.total_sequence_lengths, "total_sequence_lengths");
+    if (total_seq_len < seq_len || total_seq_len - seq_len != cache_pos) {
+        throw std::invalid_argument("Gemma4UnifiedAttention total_sequence_lengths != past + seq_len");
+    }
+    if (positions->device() != runtime.device()) {
+        auto device_positions = Tensor::empty(runtime, {1, seq_len}, DataType::kInt64);
+        device_positions->copy_from(runtime, positions);
+        positions = std::move(device_positions);
+    }
+    return {positions, cache_pos, total_seq_len, std::max(total_seq_len, static_cast<size_t>(max_pos) + 1)};
+}
 
 Gemma4UnifiedRopeTable::Gemma4UnifiedRopeTable(
     infinilm::runtime::Runtime &runtime,
@@ -239,6 +303,7 @@ Gemma4UnifiedAttention::Gemma4UnifiedAttention(
       hidden_size_(config.hidden_size),
       head_dim_(config.layer_head_dim(layer_idx)),
       sliding_window_(config.sliding_window),
+      max_position_embeddings_(config.max_position_embeddings),
       rms_norm_eps_(config.rms_norm_eps),
       is_sliding_(config.is_sliding_layer(layer_idx)),
       use_k_eq_v_(config.layer_uses_k_eq_v(layer_idx)),
@@ -394,8 +459,10 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::build_attention_mask(
                 runtime, policy, infini::ops::Fill::DefaultConfig(dev), lower_mask, neg_inf, lower_mask);
             infinilm::execution::submit<infini::ops::Tril>(
                 runtime, policy, infini::ops::Tril::DefaultConfig(dev), lower_mask, lower_diag, lower_mask);
+            auto combined = infinilm::runtime::Tensor::empty(runtime, mask->shape(), dtype);
             infinilm::execution::submit<infini::ops::Add>(
-                runtime, policy, infini::ops::Add::DefaultConfig(dev), mask, lower_mask, mask);
+                runtime, policy, infini::ops::Add::DefaultConfig(dev), mask, lower_mask, combined);
+            mask = std::move(combined);
         }
     }
 
@@ -404,6 +471,23 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::build_attention_mask(
 
 infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
     const infinilm::runtime::Tensor &position_ids,
+    const infinilm::runtime::Tensor &hidden_states,
+    global_state::ForwardContext &forward_context) const {
+    if (hidden_states->ndim() != 3) {
+        throw std::invalid_argument("Gemma4UnifiedAttention expects 3D hidden_states [batch, seq_len, hidden_size]");
+    }
+    if (hidden_states->size(0) != 1) {
+        throw std::invalid_argument("Gemma4UnifiedAttention currently supports batch_size == 1");
+    }
+    auto &runtime = forward_context.require_runtime();
+    const auto inputs = prepare_gemma4_unified_attention_inputs(
+        runtime, position_ids, hidden_states->size(1), max_position_embeddings_, forward_context.attn_metadata);
+    rope_table_->ensure_capacity(runtime, inputs.required_rope_len);
+    return forward_prepared(inputs, hidden_states, forward_context, nullptr);
+}
+
+infinilm::runtime::Tensor Gemma4UnifiedAttention::forward_prepared(
+    const Gemma4UnifiedAttentionInputs &inputs,
     const infinilm::runtime::Tensor &hidden_states,
     global_state::ForwardContext &forward_context,
     const infinilm::runtime::Tensor *precomputed_mask) const {
@@ -417,15 +501,29 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
         throw std::runtime_error("Gemma4UnifiedAttention KV cache is not initialized for layer " + std::to_string(layer_idx_));
     }
 
-    auto hidden_mutable = hidden_states;
-    const auto shape = hidden_states->shape();
-    if (shape.size() != 3) {
-        throw std::invalid_argument("Gemma4UnifiedAttention expects 3D hidden_states [batch, seq_len, hidden_size]");
-    }
-    const size_t batch_size = shape[0];
-    const size_t seq_len = shape[1];
-    const size_t total_tokens = batch_size * seq_len;
+    const size_t seq_len = hidden_states->size(1);
+    const auto &pos_ids_2d = inputs.position_ids;
+    const size_t cache_pos = inputs.cache_pos;
+    const size_t total_seq_len = inputs.total_seq_len;
 
+    // [2, 1, num_kv_heads, cache_len, head_dim]
+    const auto &kv_cache = forward_context.kv_cache_vec[layer_idx_];
+    if (kv_cache->ndim() != 5 || kv_cache->size(0) != 2
+        || kv_cache->size(2) != num_key_value_heads_
+        || kv_cache->size(4) != head_dim_) {
+        throw std::invalid_argument("Gemma4UnifiedAttention KV cache layout mismatch on layer " + std::to_string(layer_idx_));
+    }
+    if (kv_cache->size(1) != 1) {
+        throw std::invalid_argument("Gemma4UnifiedAttention currently supports cache_capacity == 1");
+    }
+    const size_t cache_len = kv_cache->size(3);
+    if (total_seq_len > cache_len) {
+        throw std::invalid_argument(
+            "Gemma4UnifiedAttention sequence length " + std::to_string(total_seq_len)
+            + " exceeds allocated max_cache_len " + std::to_string(cache_len));
+    }
+
+    auto hidden_mutable = hidden_states;
     // 1. Fused QKV (sliding layers) or fused QK (full layers with attention_k_eq_v).
     infinilm::runtime::Tensor q;
     infinilm::runtime::Tensor k_raw;
@@ -444,45 +542,17 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
 
     // 2. Apply q_norm, k_norm (weighted) and v_norm (unweighted) on [B*S, heads, head_dim].
     auto q_normed = q_norm_->forward(
-        runtime, q->view({total_tokens, num_attention_heads_, head_dim_}));
+        runtime, q->view({seq_len, num_attention_heads_, head_dim_}));
     auto k_normed = k_norm_->forward(
-        runtime, k_raw->view({total_tokens, num_key_value_heads_, head_dim_}));
+        runtime, k_raw->view({seq_len, num_key_value_heads_, head_dim_}));
     auto v_normed = apply_unweighted_v_norm_(
-        runtime, v_raw->view({total_tokens, num_key_value_heads_, head_dim_}));
+        runtime, v_raw->view({seq_len, num_key_value_heads_, head_dim_}));
 
-    auto q_4d = q_normed->view({batch_size, seq_len, num_attention_heads_, head_dim_});
-    auto k_4d = k_normed->view({batch_size, seq_len, num_key_value_heads_, head_dim_});
-    auto v_4d = v_normed->view({batch_size, seq_len, num_key_value_heads_, head_dim_});
+    auto q_4d = q_normed->view({1, seq_len, num_attention_heads_, head_dim_});
+    auto k_4d = k_normed->view({1, seq_len, num_key_value_heads_, head_dim_});
+    auto v_4d = v_normed->view({1, seq_len, num_key_value_heads_, head_dim_});
 
-    // 3. Prepare contiguous 2D int64 position_ids [batch_size, seq_len] and apply
-    // dual-theta FP32 RoPE / proportional RoPE in-place to Q and K (never to V).
-    infinilm::runtime::Tensor pos_ids_2d = position_ids;
-    if (position_ids->ndim() == 1) {
-        if (batch_size != 1 || position_ids->size(0) != seq_len) {
-            throw std::invalid_argument("Gemma4UnifiedAttention 1D position_ids shape mismatch");
-        }
-        pos_ids_2d = position_ids->contiguous(runtime)->view({1, seq_len});
-    } else if (position_ids->ndim() == 2) {
-        if (position_ids->size(0) != batch_size || position_ids->size(1) != seq_len) {
-            throw std::invalid_argument("Gemma4UnifiedAttention 2D position_ids shape mismatch");
-        }
-        if (!position_ids->is_contiguous()) {
-            pos_ids_2d = position_ids->contiguous(runtime);
-        }
-    } else {
-        throw std::invalid_argument("Gemma4UnifiedAttention expects 1D or 2D position_ids");
-    }
-
-    const auto &attn_meta = forward_context.attn_metadata;
-    const size_t cache_pos = read_first_i32_length(
-        runtime, attn_meta.first_past_sequence_length, attn_meta.past_sequence_lengths, "past_sequence_lengths");
-    const size_t total_seq_len = read_first_i32_length(
-        runtime, attn_meta.first_total_sequence_length, attn_meta.total_sequence_lengths, "total_sequence_lengths");
-    if (total_seq_len != cache_pos + seq_len) {
-        throw std::invalid_argument("Gemma4UnifiedAttention total_sequence_lengths != past + seq_len");
-    }
-
-    rope_table_->ensure_capacity(runtime, total_seq_len);
+    // 3. Apply RoPE to Q and K using the validated positions and prepared table.
     const auto cos_sin_cache = rope_table_->cos_sin_cache();
     infinilm::execution::submit<infini::ops::RotaryEmbedding>(
         runtime,
@@ -492,44 +562,10 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
         cos_sin_cache, static_cast<int64_t>(head_dim_), true, int64_t{0}, false);
     INFINILM_TRACE_OP(RoPE, q_4d);
 
-    // 4. Separate K/V write into heterogeneous 5D StaticKVCache:
-    // [2, cache_batch_cap, num_kv_heads, cache_len, head_dim].
-    auto kv_cache = forward_context.kv_cache_vec[layer_idx_];
-    if (kv_cache->ndim() != 5 || kv_cache->size(0) != 2
-        || kv_cache->size(2) != num_key_value_heads_
-        || kv_cache->size(4) != head_dim_) {
-        throw std::invalid_argument("Gemma4UnifiedAttention KV cache layout mismatch on layer " + std::to_string(layer_idx_));
-    }
-    const size_t cache_capacity = kv_cache->size(1);
-    const size_t cache_len = kv_cache->size(3);
-    if (total_seq_len > cache_len) {
-        throw std::invalid_argument(
-            "Gemma4UnifiedAttention sequence length " + std::to_string(total_seq_len)
-            + " exceeds allocated max_cache_len " + std::to_string(cache_len));
-    }
-
-    size_t physical_row = 0;
-    if (cache_capacity > 1 && batch_size == 1) {
-        if (attn_meta.static_prefill_host.has_value()) {
-            physical_row = attn_meta.static_prefill_host->physical_row;
-        } else if (attn_meta.block_tables.has_value()
-                   && *attn_meta.block_tables
-                   && (*attn_meta.block_tables)->numel() > 0) {
-            physical_row = read_first_i32_length(
-                runtime, std::nullopt, attn_meta.block_tables, "block_tables");
-        }
-    }
-    if (batch_size > cache_capacity || physical_row + batch_size > cache_capacity) {
-        throw std::invalid_argument("Gemma4UnifiedAttention batch exceeds KV cache capacity");
-    }
-
-    auto cache_slice = (batch_size == cache_capacity && physical_row == 0)
-                         ? kv_cache
-                         : kv_cache->narrow({{1, physical_row, batch_size}});
-
-    auto k_cache_all = cache_slice->narrow({{0, 0, 1}})->squeeze(0); // [B, num_kv, cache_len, D]
-    auto v_cache_all = cache_slice->narrow({{0, 1, 1}})->squeeze(0); // [B, num_kv, cache_len, D]
-    if (batch_size == 1 && seq_len == 1) {
+    // 4. Write K and V into the single static cache row.
+    auto k_cache_all = kv_cache->narrow({{0, 0, 1}})->squeeze(0); // [1, num_kv, cache_len, D]
+    auto v_cache_all = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+    if (seq_len == 1) {
         // Fast decode KV write: 1D contiguous copy for Full layers (num_kv == 1),
         // 2D strided copy for Sliding layers (halves IndexToOffset divisions vs 4D).
         auto k_dst = k_cache_all->narrow({{2, cache_pos, 1}});
@@ -558,29 +594,20 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
     auto v_active = v_cache_all->narrow({{2, kv_start, kv_len}}); // [B, num_kv, kv_len, D]
 
     // 6. GQA Q @ K^T with Gemma 4 scaling = 1.0f.
-    // Fast path: zero-copy strided batched GEMM over KV cache for batch_size == 1,
-    // and zero-copy Q reshape for decode (seq_len == 1).
+    // Use strided batched GEMM over the KV cache and a zero-copy Q reshape during decode.
     const size_t ngroup = num_attention_heads_ / num_key_value_heads_;
     infinilm::runtime::Tensor Q = (seq_len == 1)
-                                    ? q_4d->view({batch_size * num_key_value_heads_, ngroup, head_dim_})
+                                    ? q_4d->view({num_key_value_heads_, ngroup, head_dim_})
                                     : q_4d->permute({0, 2, 1, 3})
                                           ->contiguous(runtime)
-                                          ->view({batch_size * num_key_value_heads_, ngroup * seq_len, head_dim_});
+                                          ->view({num_key_value_heads_, ngroup * seq_len, head_dim_});
 
-    infinilm::runtime::Tensor K_t;
-    infinilm::runtime::Tensor V;
-    if (batch_size == 1) {
-        K_t = k_active->squeeze(0)->permute({0, 2, 1}); // [num_kv, D, kv_len], strides [cache_len*D, 1, D]
-        V = v_active->squeeze(0);                       // [num_kv, kv_len, D], strides [cache_len*D, D, 1]
-    } else {
-        auto K = k_active->contiguous(runtime)->view({batch_size * num_key_value_heads_, kv_len, head_dim_});
-        V = v_active->contiguous(runtime)->view({batch_size * num_key_value_heads_, kv_len, head_dim_});
-        K_t = K->permute({0, 2, 1});
-    }
+    auto K_t = k_active->squeeze(0)->permute({0, 2, 1}); // [num_kv, D, kv_len]
+    auto V = v_active->squeeze(0);                       // [num_kv, kv_len, D]
 
     const auto dev = runtime.device().type();
     auto attn_scores = infinilm::runtime::Tensor::empty(
-        runtime, {batch_size * num_key_value_heads_, ngroup * seq_len, kv_len}, Q->dtype());
+        runtime, {num_key_value_heads_, ngroup * seq_len, kv_len}, Q->dtype());
     const auto selected_gemm = infini::ops::Gemm::DefaultConfig(dev);
     infini::ops::GemmConfig full_fp32_config{infini::ops::GemmConfig::Fp32Precision::FullFp32};
     full_fp32_config.set_implementation_index(selected_gemm.implementation_index());
@@ -603,7 +630,7 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
         std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, attn_scores);
     INFINILM_TRACE_OP(Gemm, attn_scores);
 
-    auto attn_probs = attn_scores->view({batch_size * num_attention_heads_, seq_len, kv_len});
+    auto attn_probs = attn_scores->view({num_attention_heads_, seq_len, kv_len});
 
     // 7. Apply device-side mask (Prefill seq_len > 1; Decode seq_len == 1 is already exact via kv_start..total_seq_len).
     if (seq_len > 1) {
@@ -611,34 +638,38 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward(
                       ? *precomputed_mask
                       : build_attention_mask(
                             runtime, seq_len, kv_len, cache_pos, kv_start, attn_probs->dtype(), forward_context.mm_metadata);
+        auto masked_probs = infinilm::runtime::Tensor::empty(runtime, attn_probs->shape(), attn_probs->dtype());
         infinilm::execution::submit<infini::ops::Add>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Add::DefaultConfig(dev), attn_probs, mask, attn_probs);
-        INFINILM_TRACE_OP(Add, attn_probs);
+            infini::ops::Add::DefaultConfig(dev), attn_probs, mask, masked_probs);
+        INFINILM_TRACE_OP(Add, masked_probs);
+        attn_probs = std::move(masked_probs);
     }
 
     // 8. Softmax + Attn @ V + o_proj.
+    auto softmax_out = infinilm::runtime::Tensor::empty(runtime, attn_probs->shape(), attn_probs->dtype());
     infinilm::execution::submit<infini::ops::Softmax>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Softmax::DefaultConfig(dev),
-        attn_probs, int64_t{-1}, std::optional<infini::ops::DataType>{}, attn_probs);
-    INFINILM_TRACE_OP(Softmax, attn_probs);
+        attn_probs, int64_t{-1}, std::optional<infini::ops::DataType>{}, softmax_out);
+    INFINILM_TRACE_OP(Softmax, softmax_out);
+    auto weights = softmax_out->view({num_key_value_heads_, ngroup * seq_len, kv_len});
 
     auto attn_out = infinilm::runtime::Tensor::empty(
-        runtime, {batch_size * num_key_value_heads_, ngroup * seq_len, head_dim_}, attn_scores->dtype());
+        runtime, {num_key_value_heads_, ngroup * seq_len, head_dim_}, attn_scores->dtype());
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        gemm_config, attn_scores, V,
+        gemm_config, weights, V,
         std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0f},
         std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, attn_out);
     INFINILM_TRACE_OP(Gemm, attn_out);
 
     auto merged = (seq_len == 1)
-                    ? attn_out->view({batch_size, 1, num_attention_heads_ * head_dim_})
-                    : attn_out->view({batch_size, num_attention_heads_, seq_len, head_dim_})
+                    ? attn_out->view({1, 1, num_attention_heads_ * head_dim_})
+                    : attn_out->view({1, num_attention_heads_, seq_len, head_dim_})
                           ->permute({0, 2, 1, 3})
                           ->contiguous(runtime)
-                          ->view({batch_size, seq_len, num_attention_heads_ * head_dim_});
+                          ->view({1, seq_len, num_attention_heads_ * head_dim_});
 
     return o_proj_->forward(runtime, merged);
 }

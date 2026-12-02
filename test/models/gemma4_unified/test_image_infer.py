@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 from _common import (
+    Gemma4UnifiedTestCase,
     detect_test_device,
     has_native_infinilm,
     make_tiny_unified_config,
@@ -19,7 +20,24 @@ from _common import (
 )
 
 
-class TestGemma4UnifiedImageInfer(unittest.TestCase):
+class TestGemma4UnifiedImageInfer(Gemma4UnifiedTestCase):
+    def test_remote_images_are_rejected_before_open(self):
+        from unittest.mock import patch
+
+        from infinilm.multimodal.multimodal import resolve_multimodal_inputs
+
+        with patch("PIL.Image.open") as open_image:
+            for item in (
+                {"type": "image_url", "image_url": {"url": "http://example.test/img"}},
+                {"type": "image", "image": "  HTTPS://example.test/img  "},
+            ):
+                with self.subTest(item=item):
+                    with self.assertRaisesRegex(
+                        ValueError, r"Remote HTTP\(S\) media URLs"
+                    ):
+                        resolve_multimodal_inputs([{"role": "user", "content": [item]}])
+            open_image.assert_not_called()
+
     def test_patch_compaction_and_multi_image_spans(self):
         from infinilm.processors.gemma4_unified_processor import (
             assemble_multimodal_spans,

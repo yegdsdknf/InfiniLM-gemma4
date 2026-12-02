@@ -106,6 +106,12 @@ class LLMEngine:
         self.config = config
         self._async_abort_owner = False
         hf_config = read_hf_config(config.model_path)
+        if (
+            hf_config.get("model_type") == "gemma4_unified"
+            and config.cache_type == "static"
+            and config.static_cache_capacity != 1
+        ):
+            raise ValueError("gemma4_unified requires static_cache_capacity == 1")
         has_mamba_cache = model_uses_mamba_cache(hf_config)
         if has_mamba_cache and config.enable_prefix_caching:
             model_type = hf_config["model_type"]

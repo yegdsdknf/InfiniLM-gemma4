@@ -45,27 +45,21 @@ infinilm::runtime::Tensor Gemma4UnifiedMLP::forward(
     auto [gate, up] = gate_up_proj_->forward_split(runtime, x);
 
     const auto dev = runtime.device().type();
-    // Run GeGLU in-place when `gate` is contiguous (e.g. decode seq_len == 1) to eliminate
-    // 48 temporary allocations per token. For strided prefill slices (seq_len > 1), write to
-    // a contiguous buffer so Gelu/Mul avoid output IndexToOffset divisions and down_proj GEMM
-    // receives a contiguous input matrix.
-    infinilm::runtime::Tensor activated =
-        gate->is_contiguous()
-            ? gate
-            : infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
+    auto gelu_out = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
     infinilm::execution::submit<infini::ops::Gelu>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Gelu::DefaultConfig(dev),
-        gate, gelu_approximate_, activated);
-    INFINILM_TRACE_OP(Gelu, activated);
+        gate, gelu_approximate_, gelu_out);
+    INFINILM_TRACE_OP(Gelu, gelu_out);
 
+    auto mul_out = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Mul::DefaultConfig(dev),
-        activated, up, activated);
-    INFINILM_TRACE_OP(Mul, activated);
+        gelu_out, up, mul_out);
+    INFINILM_TRACE_OP(Mul, mul_out);
 
-    return down_proj_->forward(runtime, activated);
+    return down_proj_->forward(runtime, mul_out);
 }
 
 Gemma4UnifiedDecoderLayer::Gemma4UnifiedDecoderLayer(
@@ -108,7 +102,7 @@ Gemma4UnifiedDecoderLayer::Gemma4UnifiedDecoderLayer(
 }
 
 infinilm::runtime::Tensor Gemma4UnifiedDecoderLayer::forward(
-    const infinilm::runtime::Tensor &position_ids,
+    const Gemma4UnifiedAttentionInputs &attention_inputs,
     const infinilm::runtime::Tensor &hidden_states,
     global_state::ForwardContext &forward_context,
     const infinilm::runtime::Tensor *precomputed_mask) const {
@@ -117,7 +111,7 @@ infinilm::runtime::Tensor Gemma4UnifiedDecoderLayer::forward(
 
     // 1. Self-Attention sub-block: post_attention_layernorm(self_attn(input_layernorm(x)))
     auto attn_in = input_layernorm_->forward(runtime, hidden_states);
-    auto attn_out = self_attn_->forward(position_ids, attn_in, forward_context, precomputed_mask);
+    auto attn_out = self_attn_->forward_prepared(attention_inputs, attn_in, forward_context, precomputed_mask);
     attn_out = post_attention_layernorm_->forward(runtime, attn_out);
 
     // 2. Fused residual add + pre_feedforward_layernorm (Slot 0 FusedAddRmsNorm):
@@ -129,15 +123,17 @@ infinilm::runtime::Tensor Gemma4UnifiedDecoderLayer::forward(
     // 3. Feed-Forward sub-block: residual + post_feedforward_layernorm(mlp(mlp_in))
     auto mlp_out = mlp_->forward(runtime, attn_out);
     mlp_out = post_feedforward_layernorm_->forward(runtime, mlp_out);
+    // Both post norms allocate their own outputs. The attention buffer can now
+    // hold the sum while the pre-layer hidden state supplies the residual.
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Add::DefaultConfig(dev), residual, mlp_out, mlp_out);
-    INFINILM_TRACE_OP(Add, mlp_out);
+        infini::ops::Add::DefaultConfig(dev), residual, mlp_out, attn_out);
+    INFINILM_TRACE_OP(Add, attn_out);
 
-    // 3. Per-layer scalar modulation: hidden_states *= layer_scalar
+    // 4. Apply the per-layer scalar and reuse the MLP output buffer.
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Mul::DefaultConfig(dev), mlp_out, layer_scalar_.tensor(), mlp_out);
+        infini::ops::Mul::DefaultConfig(dev), attn_out, layer_scalar_.tensor(), mlp_out);
     INFINILM_TRACE_OP(Mul, mlp_out);
 
     return mlp_out;
@@ -148,7 +144,8 @@ Gemma4UnifiedTextModel::Gemma4UnifiedTextModel(
     const Gemma4UnifiedConfig &config,
     const std::shared_ptr<infinilm::config::ModelConfig> &raw_model_config,
     const engine::distributed::RankInfo &rank_info,
-    backends::AttentionBackend attention_backend) {
+    backends::AttentionBackend attention_backend)
+    : max_position_embeddings_(config.max_position_embeddings) {
     models::validate_runtime_construction(raw_model_config, runtime, rank_info);
     if (rank_info.pp_size != 1) {
         throw std::invalid_argument("Gemma4UnifiedTextModel currently supports pp_size == 1");
@@ -209,80 +206,69 @@ infinilm::runtime::Tensor Gemma4UnifiedTextModel::embed_tokens_scaled(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &input_ids) const {
     auto embeds = embed_tokens_->forward(runtime, input_ids);
+    auto scaled = infinilm::runtime::Tensor::empty(runtime, embeds->shape(), embeds->dtype());
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Mul::DefaultConfig(runtime.device().type()),
-        embeds, embed_scale_, embeds);
-    INFINILM_TRACE_OP(Mul, embeds);
-    return embeds;
+        embeds, embed_scale_, scaled);
+    INFINILM_TRACE_OP(Mul, scaled);
+    return scaled;
 }
 
 infinilm::runtime::Tensor Gemma4UnifiedTextModel::forward_embeds(
     const infinilm::runtime::Tensor &inputs_embeds,
     const infinilm::runtime::Tensor &position_ids,
-    global_state::ForwardContext &forward_context,
-    bool slice_last_token_before_norm) const {
+    global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
-    auto hidden_states = inputs_embeds;
-
-    // Normalize 2D contiguous position_ids once across all 48 layers.
-    infinilm::runtime::Tensor pos_ids_2d = position_ids;
-    if (hidden_states->ndim() == 3) {
-        const size_t batch_size = hidden_states->size(0);
-        const size_t seq_len = hidden_states->size(1);
-        if (position_ids->ndim() == 1 && batch_size == 1 && position_ids->size(0) == seq_len) {
-            pos_ids_2d = position_ids->contiguous(runtime)->view({1, seq_len});
-        } else if (position_ids->ndim() == 2 && !position_ids->is_contiguous()) {
-            pos_ids_2d = position_ids->contiguous(runtime);
+    if (inputs_embeds->ndim() != 3) {
+        throw std::invalid_argument("Gemma4UnifiedTextModel expects 3D inputs_embeds [batch, seq_len, hidden_size]");
+    }
+    if (inputs_embeds->size(0) != 1) {
+        throw std::invalid_argument("Gemma4UnifiedTextModel currently supports batch_size == 1");
+    }
+    for (const auto &cache : forward_context.kv_cache_vec) {
+        if (cache && cache->ndim() == 5 && cache->size(1) != 1) {
+            throw std::invalid_argument("Gemma4UnifiedTextModel currently supports cache_capacity == 1");
         }
     }
 
-    // Share prefill attention masks across all 40 Sliding layers and all 8 Full layers
-    // (builds at most 2 masks per prefill instead of 48!).
+    const size_t seq_len = inputs_embeds->size(1);
+    const auto attention_inputs = prepare_gemma4_unified_attention_inputs(
+        runtime, position_ids, seq_len, max_position_embeddings_, forward_context.attn_metadata);
+    sliding_rope_table_->ensure_capacity(runtime, attention_inputs.required_rope_len);
+    full_rope_table_->ensure_capacity(runtime, attention_inputs.required_rope_len);
+
+    // Share one prefill mask per attention type across the layers.
     infinilm::runtime::Tensor sliding_mask;
     infinilm::runtime::Tensor full_mask;
-    if (hidden_states->ndim() == 3 && hidden_states->size(1) > 1) {
-        const size_t seq_len = hidden_states->size(1);
-        const auto &attn_meta = forward_context.attn_metadata;
-        if (attn_meta.first_past_sequence_length.has_value()
-            && attn_meta.first_total_sequence_length.has_value()) {
-            const size_t cache_pos = *attn_meta.first_past_sequence_length;
-            const size_t total_seq_len = *attn_meta.first_total_sequence_length;
-            if (total_seq_len == cache_pos + seq_len) {
-                if (first_sliding_layer_) {
-                    const auto &sa = first_sliding_layer_->self_attn();
-                    size_t kv_start = 0;
-                    if (sa->sliding_window() > 0 && cache_pos + 1 > sa->sliding_window()) {
-                        kv_start = cache_pos + 1 - sa->sliding_window();
-                    }
-                    sliding_mask = sa->build_attention_mask(
-                        runtime, seq_len, total_seq_len - kv_start, cache_pos, kv_start,
-                        hidden_states->dtype(), forward_context.mm_metadata);
-                }
-                if (first_full_layer_) {
-                    const auto &fa = first_full_layer_->self_attn();
-                    full_mask = fa->build_attention_mask(
-                        runtime, seq_len, total_seq_len, cache_pos, 0,
-                        hidden_states->dtype(), forward_context.mm_metadata);
-                }
+    if (seq_len > 1) {
+        const size_t cache_pos = attention_inputs.cache_pos;
+        const size_t total_seq_len = attention_inputs.total_seq_len;
+        if (first_sliding_layer_) {
+            const auto &sa = first_sliding_layer_->self_attn();
+            size_t kv_start = 0;
+            if (sa->sliding_window() > 0 && cache_pos + 1 > sa->sliding_window()) {
+                kv_start = cache_pos + 1 - sa->sliding_window();
             }
+            sliding_mask = sa->build_attention_mask(
+                runtime, seq_len, total_seq_len - kv_start, cache_pos, kv_start,
+                inputs_embeds->dtype(), forward_context.mm_metadata);
+        }
+        if (first_full_layer_) {
+            full_mask = first_full_layer_->self_attn()->build_attention_mask(
+                runtime, seq_len, total_seq_len, cache_pos, 0,
+                inputs_embeds->dtype(), forward_context.mm_metadata);
         }
     }
 
+    auto hidden_states = inputs_embeds;
     for (const auto &layer : layers_) {
         const infinilm::runtime::Tensor *mask_ptr = layer->is_sliding()
                                                       ? (sliding_mask ? &sliding_mask : nullptr)
                                                       : (full_mask ? &full_mask : nullptr);
-        hidden_states = layer->forward(pos_ids_2d, hidden_states, forward_context, mask_ptr);
+        hidden_states = layer->forward(attention_inputs, hidden_states, forward_context, mask_ptr);
     }
 
-    if (slice_last_token_before_norm && hidden_states->ndim() == 3 && hidden_states->size(1) > 1) {
-        const size_t seq_len = hidden_states->size(1);
-        hidden_states = hidden_states->narrow({{1, seq_len - 1, 1}});
-        if (!hidden_states->is_contiguous()) {
-            hidden_states = hidden_states->contiguous(runtime);
-        }
-    }
     return norm_->forward(runtime, hidden_states);
 }
 

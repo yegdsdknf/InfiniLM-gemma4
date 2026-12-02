@@ -8,16 +8,19 @@ import unittest
 from pathlib import Path
 
 from _common import (
+    Gemma4UnifiedTestCase,
     assert_device_trace_no_cpu_fallback,
     detect_test_device,
     expected_weight_shapes,
     has_native_infinilm,
     make_official_12b_config,
     make_tiny_unified_config,
+    parse_infini_ops_trace_records,
+    run_device_trace_subprocess,
 )
 
 
-class TestGemma4UnifiedConfig(unittest.TestCase):
+class TestGemma4UnifiedConfig(Gemma4UnifiedTestCase):
     def test_official_12b_heterogeneous_spec(self):
         cfg = make_official_12b_config()
         self.assertEqual(cfg["model_type"], "gemma4_unified")
@@ -139,6 +142,32 @@ class TestGemma4UnifiedConfig(unittest.TestCase):
                     valid_trace + "\n" + bad_line, expected_device="metax"
                 )
 
+        for bad_line, error in (
+            (
+                '[INFINI_OPS_TRACE_CALLS] {"operator_name":"Gemm","device_type":"cpu"} extra',
+                "trailing text",
+            ),
+            (
+                '[INFINI_OPS_TRACE_CALLS] {"operator_name":"Gemm","device_type":"nvidia"}',
+                "Unexpected operator device",
+            ),
+            ("[INFINI_OPS_TRACE_CALLS] no object", "missing JSON object"),
+            ("[INFINI_OPS_TRACE_CALLS] {", "malformed JSON"),
+            (
+                '[INFINI_OPS_TRACE_CALLS] {"device_type":"metax"}',
+                "missing operator_name",
+            ),
+            (
+                '[INFINI_OPS_TRACE_CALLS] {"operator_name":"Gemm"}',
+                "missing device_type",
+            ),
+        ):
+            with self.subTest(bad_line=bad_line):
+                with self.assertRaisesRegex(AssertionError, error):
+                    assert_device_trace_no_cpu_fallback(
+                        valid_trace + "\n" + bad_line, expected_device="metax"
+                    )
+
         # Missing required operator must fail.
         with self.assertRaises(AssertionError):
             assert_device_trace_no_cpu_fallback(
@@ -146,6 +175,37 @@ class TestGemma4UnifiedConfig(unittest.TestCase):
                 expected_device="metax",
                 required_ops=("Embedding", "LayerNorm"),
             )
+
+    def test_detailed_trace_environment_schema_and_log_capture(self):
+        basic = (
+            '[INFINI_OPS_TRACE_CALLS] {"operator_name":"Gemm",'
+            '"device_type":"metax","implementation":0}'
+        )
+        detailed = (
+            '[INFINI_OPS_TRACE_CALLS_DETAILED] {"operator_name":"Gemm","implementation":0,'
+            '"tensors":[{"index":0,"device":"metax","dtype":"bf16",'
+            '"shape":[640,3840],"strides":[1,640]}]}'
+        )
+        script = (
+            "import os, sys; "
+            "assert os.environ['INFINI_OPS_TRACE_CALLS'] == '1'; "
+            "assert os.environ['INFINI_OPS_TRACE_CALLS_DETAILED'] == '1'; "
+            f"print({basic!r}, file=sys.stderr); print({detailed!r}, file=sys.stderr)"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log = Path(tmpdir) / "ops.log"
+            records = run_device_trace_subprocess(
+                script,
+                expected_device="metax",
+                required_ops=("Gemm",),
+                timeout=10,
+                detailed=True,
+                save_log_path=log,
+            )
+            self.assertEqual(records[0]["tensors"][0]["shape"], [640, 3840])
+            self.assertIn(detailed, log.read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(AssertionError, "trailing text"):
+            parse_infini_ops_trace_records(detailed + " extra", detailed=True)
 
     @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
     def test_native_registration_and_256k_config_parse(self):

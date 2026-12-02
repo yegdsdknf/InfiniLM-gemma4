@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from _common import (
+    Gemma4UnifiedTestCase,
     detect_test_device,
     has_native_infinilm,
     make_tiny_unified_config,
@@ -40,7 +41,7 @@ FIXED_TEXT_PROMPTS = [
 ]
 
 
-class TestGemma4UnifiedTextInfer(unittest.TestCase):
+class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
     def test_fixed_prompt_set_size(self):
         self.assertGreaterEqual(len(FIXED_TEXT_PROMPTS), 20)
 
@@ -89,10 +90,34 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
                 }
             )
 
+    def test_llm_engine_rejects_static_cache_capacity_two_before_construction(self):
+        import json
+        from unittest.mock import patch
+
+        from infinilm.config.engine_config import EngineConfig
+        from infinilm.llm import llm
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "config.json").write_text(
+                json.dumps({"model_type": "gemma4_unified"}), encoding="utf-8"
+            )
+            config = EngineConfig(
+                model_path=tmpdir, cache_type="static", static_cache_capacity=2
+            )
+            with (
+                patch.object(llm, "ModelRunner") as runner,
+                patch.object(llm, "StaticScheduler") as scheduler,
+            ):
+                with self.assertRaisesRegex(ValueError, "static_cache_capacity == 1"):
+                    llm.LLMEngine(config)
+                runner.assert_not_called()
+                scheduler.assert_not_called()
+
     def test_static_scheduler_build_model_inputs_prefill_decode_and_prefix(self):
         from types import SimpleNamespace
         from unittest.mock import patch
 
+        import infinilm
         from infinilm.processors.gemma4_unified_processor import (
             Gemma4UnifiedProcessor,
         )
@@ -134,7 +159,10 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
                 return tensor.to_numpy().tolist()
             return tensor.arr.tolist()
 
-        with patch.dict("sys.modules", {"infinilm._core": fake_ic}):
+        with (
+            patch.dict("sys.modules", {"infinilm._core": fake_ic}),
+            patch.object(infinilm, "_core", fake_ic),
+        ):
             # 1) Prefill of 4 tokens
             req = _FakeReq([2, 10, 11, 12])
             so_pre = SimpleNamespace(
@@ -167,21 +195,29 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
             self.assertEqual(_to_list(mi_dec1["past_kv_lengths"]), [4])
             self.assertEqual(_to_list(mi_dec1["total_kv_lengths"]), [5])
 
-            # 3) Decode step 2 (total=6) on non-zero physical_row with cache_capacity=2
+            # 3) Decode step 2 stays on row zero (total=6).
             req.generated_token_ids.append(100)
             so_dec2 = SimpleNamespace(
                 scheduled_requests=[req],
                 is_prefill=False,
                 prefix_hit_len=0,
-                physical_row=1,
-                cache_capacity=2,
+                physical_row=0,
+                cache_capacity=1,
                 cache_row_length=64,
             )
             mi_dec2 = proc.build_model_inputs(so_dec2)
             self.assertEqual(_to_list(mi_dec2["past_kv_lengths"]), [5])
             self.assertEqual(_to_list(mi_dec2["total_kv_lengths"]), [6])
-            self.assertEqual(_to_list(mi_dec2["block_tables"]), [[1]])
-            self.assertEqual(_to_list(mi_dec2["slot_mapping"]), [64 + 5])
+            self.assertIsNone(mi_dec2["block_tables"])
+            self.assertIsNone(mi_dec2["slot_mapping"])
+
+            so_dec2.cache_capacity = 2
+            with self.assertRaisesRegex(ValueError, "cache_capacity == 1"):
+                proc.build_model_inputs(so_dec2)
+            so_dec2.cache_capacity = 1
+            so_dec2.scheduled_requests.append(req)
+            with self.assertRaisesRegex(ValueError, "exactly one scheduled request"):
+                proc.build_model_inputs(so_dec2)
 
             # 4) Prefill with prefix_hit_len=2
             req2 = _FakeReq([2, 10, 13, 14])
@@ -198,6 +234,116 @@ class TestGemma4UnifiedTextInfer(unittest.TestCase):
             self.assertEqual(_to_list(mi_hit["position_ids"]), [[2, 3]])
             self.assertEqual(_to_list(mi_hit["past_kv_lengths"]), [2])
             self.assertEqual(_to_list(mi_hit["total_kv_lengths"]), [4])
+
+    @unittest.skipUnless(
+        has_native_infinilm() and detect_test_device() != "cpu",
+        "Native gemma4_unified forward requires accelerator Slot 0 providers",
+    )
+    def test_native_batch_and_position_guards(self):
+        import infinilm._core as core
+        from infinilm.cache import StaticKVCacheConfig
+        from infinilm.infer_engine import InferEngine
+        from infinilm.modeling_utils import load_model_state_dict_by_file
+
+        max_positions = 32
+        cfg = make_tiny_unified_config(max_position_embeddings=max_positions)
+        cases = (
+            ([[2, 3], [10, 11]], [[0, 1], [0, 1]], core.int64, "batch_size == 1"),
+            ([[2]], [[-1]], core.int64, "max_position_embeddings"),
+            ([[2]], [[max_positions]], core.int64, "max_position_embeddings"),
+            ([[2]], [[0]], core.int32, "position_ids must have dtype int64"),
+            ([[2]], [[0, 1]], core.int64, "position_ids must have shape"),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            write_synthetic_checkpoint(Path(tmpdir), cfg)
+            device = core.device(detect_test_device(), 0)
+            with self.assertRaisesRegex(ValueError, "static_cache_capacity == 1"):
+                InferEngine(
+                    tmpdir,
+                    device=device,
+                    cache_config=StaticKVCacheConfig(
+                        max_batch_size=2, max_cache_len=16
+                    ),
+                    attention_backend="default",
+                )
+            for ids, positions, dtype, error in cases:
+                with self.subTest(ids=ids, positions=positions, dtype=dtype):
+                    # A failed native forward retires the worker.
+                    engine = InferEngine(
+                        tmpdir,
+                        device=device,
+                        cache_config=StaticKVCacheConfig(
+                            max_batch_size=1, max_cache_len=16
+                        ),
+                        attention_backend="default",
+                    )
+                    load_model_state_dict_by_file(engine, tmpdir, dtype=engine.dtype)
+                    batch = len(ids)
+                    seq_len = len(ids[0])
+                    offsets = list(range(0, (batch + 1) * seq_len, seq_len))
+                    with self.assertRaisesRegex(ValueError, error):
+                        engine.forward_raw(
+                            core.from_list(ids, dtype=core.int64),
+                            position_ids=core.from_list(positions, dtype=dtype),
+                            past_kv_lengths=core.from_list(
+                                [0] * batch, dtype=core.int32
+                            ),
+                            total_kv_lengths=core.from_list(
+                                [seq_len] * batch, dtype=core.int32
+                            ),
+                            input_offsets=core.from_list(offsets, dtype=core.int32),
+                            cu_seqlens=core.from_list(offsets, dtype=core.int32),
+                            top_k=1,
+                        )
+
+    @unittest.skipUnless(
+        has_native_infinilm() and detect_test_device() != "cpu",
+        "Native gemma4_unified forward requires accelerator Slot 0 providers",
+    )
+    def test_native_last_token_sampling_preserves_full_hidden_states(self):
+        import infinilm._core as core
+        from infinilm.cache import StaticKVCacheConfig
+        from infinilm.infer_engine import InferEngine
+        from infinilm.modeling_utils import load_model_state_dict_by_file
+
+        cfg = make_tiny_unified_config()
+        cache_config = StaticKVCacheConfig(max_batch_size=1, max_cache_len=16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            write_synthetic_checkpoint(Path(tmpdir), cfg)
+            engine = InferEngine(
+                tmpdir,
+                device=core.device(detect_test_device(), 0),
+                cache_config=cache_config,
+                attention_backend="default",
+            )
+            load_model_state_dict_by_file(engine, tmpdir, dtype=engine.dtype)
+
+            outputs = {}
+            for sample_all, positions in ((False, [0, 1, 2]), (True, [[0, 1, 2]])):
+                engine.reset_cache(cache_config)
+                outputs[sample_all] = engine.forward_raw(
+                    core.from_list([[2, 10, 11]], dtype=core.int64),
+                    position_ids=core.from_list(positions, dtype=core.int64),
+                    past_kv_lengths=core.from_list([0], dtype=core.int32),
+                    total_kv_lengths=core.from_list([3], dtype=core.int32),
+                    input_offsets=core.from_list([0, 3], dtype=core.int32),
+                    cu_seqlens=core.from_list([0, 3], dtype=core.int32),
+                    sample_all_positions=sample_all,
+                    top_k=1,
+                )
+                self.assertEqual(
+                    tuple(outputs[sample_all]["hidden_states"].shape),
+                    (1, 3, cfg["text_config"]["hidden_size"]),
+                )
+
+            cpu = core.device("cpu", 0)
+            last_logits = outputs[False]["logits"].to(cpu).to_numpy()
+            all_logits = outputs[True]["logits"].to(cpu).to_numpy()
+            self.assertEqual(last_logits.shape[1], 1)
+            self.assertEqual(all_logits.shape[1], 3)
+            np.testing.assert_allclose(
+                last_logits, all_logits[:, -1:, :], rtol=1e-5, atol=1e-6
+            )
 
     @unittest.skipUnless(
         has_native_infinilm() and detect_test_device() != "cpu",

@@ -9,6 +9,8 @@ import struct
 import subprocess
 import sys
 import types
+import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -29,44 +31,116 @@ def has_native_infinilm() -> bool:
         return False
 
 
-def _install_host_infinilm_stub_if_needed() -> None:
-    """Allow pure-Python host tests to import submodules when `_infinilm` is not built.
-
-    `python/infinilm/__init__.py` eagerly imports `._core` -> `_infinilm`. On host-only
-    environments (CI / macOS without C++ extensions), registering lightweight package
-    stubs lets pure-Python modules (`processors`, `multimodal`, `_remap_gemma4_unified`)
-    import cleanly while leaving native environments completely untouched.
-    """
-    if has_native_infinilm():
-        return
-    if "infinilm" not in sys.modules:
-        pkg = types.ModuleType("infinilm")
-        pkg.__path__ = [str(PYTHON_ROOT / "infinilm")]
-        pkg.__package__ = "infinilm"
-        sys.modules["infinilm"] = pkg
-    if "infinilm._core" not in sys.modules:
-        core_stub = types.ModuleType("infinilm._core")
-        core_stub.float32 = "float32"
-        core_stub.float16 = "float16"
-        core_stub.bfloat16 = "bfloat16"
-        core_stub.int64 = "int64"
-        core_stub.int32 = "int32"
-        sys.modules["infinilm._core"] = core_stub
-        setattr(sys.modules["infinilm"], "_core", core_stub)
+class _HostDType(str):
+    pass
 
 
-_install_host_infinilm_stub_if_needed()
+class _HostTensor:
+    def __init__(self, data, dtype=None):
+        # NumPy stores the raw 16-bit representation of BF16 in this stub.
+        self._array = np.asarray(data, dtype="uint16" if dtype == "bfloat16" else dtype)
+        self.shape = self._array.shape
+        self.dtype = dtype if dtype is not None else _HostDType(self._array.dtype.name)
+        self._underlying = self
+
+    def to_numpy(self):
+        return self._array
+
+    def view(self, shape):
+        return _HostTensor(self._array.reshape(shape), self.dtype)
+
+
+def _host_infinilm_modules():
+    package = types.ModuleType("infinilm")
+    package.__path__ = [str(PYTHON_ROOT / "infinilm")]
+    core = types.ModuleType("infinilm._core")
+    core.__path__ = [str(PYTHON_ROOT / "infinilm" / "_core")]
+    core.Tensor = _HostTensor
+    core.dtype = _HostDType
+    for name in (
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "float16",
+        "bfloat16",
+        "float32",
+        "float64",
+    ):
+        setattr(core, name, _HostDType(name))
+    for alias, name in {
+        "half": "float16",
+        "float": "float32",
+        "double": "float64",
+        "short": "int16",
+        "int": "int32",
+        "long": "int64",
+    }.items():
+        setattr(core, alias, getattr(core, name))
+    core.from_list = _HostTensor
+    core.from_numpy = _HostTensor
+    package._core = core
+
+    # Python wrappers can inherit their native bases during import.
+    # No native engine is constructed in host tests.
+    lib = types.ModuleType("infinilm.lib")
+    native = types.ModuleType("infinilm.lib._infinilm")
+    for name in (
+        "InferEngine",
+        "CacheConfig",
+        "StaticKVCacheConfig",
+        "PagedKVCacheConfig",
+    ):
+        setattr(native, name, type(name, (), {}))
+    lib._infinilm = native
+    return {module.__name__: module for module in (package, core, lib, native)}
+
+
+@contextmanager
+def _scoped_host_infinilm():
+    def pop_infinilm_modules():
+        return {
+            name: sys.modules.pop(name)
+            for name in tuple(sys.modules)
+            if name == "infinilm" or name.startswith("infinilm.")
+        }
+
+    original = pop_infinilm_modules()
+    try:
+        sys.modules.update(_host_infinilm_modules())
+        yield
+    finally:
+        pop_infinilm_modules()
+        sys.modules.update(original)
+
+
+class Gemma4UnifiedTestCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        if not has_native_infinilm():
+            self.enterContext(_scoped_host_infinilm())
 
 
 def detect_test_device() -> str:
     env_dev = os.environ.get("GEMMA4_UNIFIED_DEVICE")
     if env_dev:
-        return env_dev
+        # Use the provider names emitted by InfiniRT in operator traces.
+        aliases = {
+            "cuda": "nvidia",
+            "mlu": "cambricon",
+            "npu": "ascend",
+            "musa": "moore",
+        }
+        return aliases.get(env_dev.lower(), env_dev.lower())
     if not has_native_infinilm():
         return "cpu"
     import infinilm._core as core
 
-    for candidate in ("metax", "cuda", "cpu"):
+    for candidate in ("metax", "nvidia", "cpu"):
         try:
             if core.get_device_count(candidate) > 0:
                 return candidate
@@ -452,24 +526,51 @@ def write_synthetic_checkpoint(
     return tensors
 
 
-def parse_infini_ops_trace_records(trace_text: str) -> List[Dict[str, object]]:
-    """Parse structured `[INFINI_OPS_TRACE_CALLS] {...}` JSON records from logs."""
-    records: List[Dict[str, object]] = []
-    marker = "[INFINI_OPS_TRACE_CALLS]"
-    for raw_line in trace_text.splitlines():
-        line = raw_line.strip()
-        if marker not in line:
+def parse_infini_ops_trace_records(
+    trace_text: str, *, detailed: bool = False
+) -> List[Dict[str, object]]:
+    marker = (
+        "[INFINI_OPS_TRACE_CALLS_DETAILED]" if detailed else "[INFINI_OPS_TRACE_CALLS]"
+    )
+    decoder = json.JSONDecoder()
+    records = []
+    for line_number, line in enumerate(trace_text.splitlines(), 1):
+        _, found, payload = line.partition(marker)
+        if not found:
             continue
-        brace_idx = line.find("{", line.find(marker))
-        if brace_idx == -1:
-            continue
-        payload = line[brace_idx:]
+        payload = payload.lstrip()
+        error = f"Invalid {marker} record on line {line_number}"
+        if not payload.startswith("{"):
+            raise AssertionError(f"{error}: missing JSON object")
         try:
-            obj = json.loads(payload)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and "operator_name" in obj and "device_type" in obj:
-            records.append(obj)
+            obj, end = decoder.raw_decode(payload)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"{error}: malformed JSON") from exc
+        if payload[end:].strip():
+            raise AssertionError(f"{error}: trailing text after JSON object")
+        op_name = obj.get("operator_name")
+        if not isinstance(op_name, str) or not op_name.strip():
+            raise AssertionError(f"{error}: missing operator_name")
+        if detailed:
+            # Detailed records carry the device in each tensor entry.
+            tensors = obj.get("tensors")
+            if (
+                not isinstance(tensors, list)
+                or not tensors
+                or any(
+                    not isinstance(tensor, dict)
+                    or not isinstance(tensor.get("device"), str)
+                    or not tensor["device"].strip()
+                    or not isinstance(tensor.get("shape"), list)
+                    for tensor in tensors
+                )
+            ):
+                raise AssertionError(f"{error}: missing detailed tensor metadata")
+        else:
+            device_type = obj.get("device_type")
+            if not isinstance(device_type, str) or not device_type.strip():
+                raise AssertionError(f"{error}: missing device_type")
+        records.append(obj)
     return records
 
 
@@ -489,8 +590,8 @@ def assert_device_trace_no_cpu_fallback(
 
     Enforces:
       1. At least one valid `[INFINI_OPS_TRACE_CALLS]` provider record is present.
-      2. Zero records execute on `device_type == "cpu"` (for ANY operator), and no
-         legacy/plain-text CPU operator fallback lines appear either.
+      2. Every record executes on the expected accelerator, and no legacy CPU
+         fallback lines appear.
       3. Every operator in `required_ops` appears at least once on `expected_device`.
 
     Returns sorted deduplicated `(operator_name, device_type)` pairs.
@@ -506,17 +607,18 @@ def assert_device_trace_no_cpu_fallback(
     ops_on_expected: set[str] = set()
 
     for rec in records:
-        op_name = str(rec.get("operator_name", "")).strip()
-        dev_type = str(rec.get("device_type", "")).strip()
-        if not op_name or not dev_type:
-            continue
+        op_name = rec["operator_name"]
+        dev_type = rec["device_type"]
         seen_pairs.add((op_name, dev_type))
         if dev_type.lower() == "cpu":
             raise AssertionError(
                 f"Forbidden operator-level CPU fallback detected in JSON trace: {rec}"
             )
-        if dev_type.lower() == expected_lower:
-            ops_on_expected.add(op_name.lower())
+        if dev_type.lower() != expected_lower:
+            raise AssertionError(
+                f"Unexpected operator device '{dev_type}' (expected '{expected_device}'): {rec}"
+            )
+        ops_on_expected.add(op_name.lower())
 
     # Secondary defense for non-JSON / legacy plain-text operator trace lines.
     legacy_cpu_pat = re.compile(
@@ -525,7 +627,7 @@ def assert_device_trace_no_cpu_fallback(
     )
     for raw_line in trace_text.splitlines():
         line = raw_line.strip()
-        if not line or "[INFINI_OPS_TRACE_CALLS]" in line:
+        if not line or "[INFINI_OPS_TRACE_CALLS" in line:
             continue
         if legacy_cpu_pat.search(line):
             raise AssertionError(
@@ -548,29 +650,46 @@ def run_device_trace_subprocess(
     expected_device: str,
     required_ops: Sequence[str],
     extra_env: Optional[Dict[str, str]] = None,
-) -> List[Tuple[str, str]]:
-    """Run a child Python process with checkout `python/` first on PYTHONPATH and validate trace."""
+    timeout: int = 300,
+    detailed: bool = False,
+    save_log_path: Optional[Path] = None,
+) -> List[Dict[str, object]]:
+    """Validate the subprocess trace and return records at the requested detail level."""
     env = dict(os.environ)
-    existing_pp = env.get("PYTHONPATH", "")
-    checkout_python = str(PYTHON_ROOT)
-    env["PYTHONPATH"] = (
-        f"{checkout_python}{os.pathsep}{existing_pp}"
-        if existing_pp
-        else checkout_python
-    )
-    env["INFINI_OPS_TRACE_CALLS"] = "1"
     if extra_env:
         env.update(extra_env)
+    existing_pp = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(PYTHON_ROOT), existing_pp] if existing_pp else [str(PYTHON_ROOT)]
+    )
+    env["INFINI_OPS_TRACE_CALLS"] = "1"
+    env["INFINI_OPS_TRACE_CALLS_DETAILED"] = "1" if detailed else "0"
 
     proc = subprocess.run(
         [sys.executable, "-c", script],
         env=env,
         capture_output=True,
         text=True,
-        check=True,
+        timeout=timeout,
     )
-    return assert_device_trace_no_cpu_fallback(
-        proc.stdout + "\n" + proc.stderr,
-        expected_device=expected_device,
-        required_ops=required_ops,
+    trace_text = proc.stdout + "\n" + proc.stderr
+    if save_log_path is not None:
+        save_log_path.write_text(trace_text, encoding="utf-8")
+    proc.check_returncode()
+    assert_device_trace_no_cpu_fallback(
+        trace_text, expected_device=expected_device, required_ops=required_ops
     )
+    records = parse_infini_ops_trace_records(trace_text, detailed=detailed)
+    if detailed:
+        if not records:
+            raise AssertionError("No detailed operator records found in trace")
+        for record in records:
+            for tensor in record["tensors"]:
+                if (
+                    tensor["device"].lower() == "cpu"
+                    or tensor["device"].lower() != expected_device.lower()
+                ):
+                    raise AssertionError(
+                        f"Unexpected detailed tensor device (expected '{expected_device}'): {record}"
+                    )
+    return records

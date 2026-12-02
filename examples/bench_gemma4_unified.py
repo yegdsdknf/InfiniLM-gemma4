@@ -15,12 +15,15 @@ VRAM, git SHA, model config metadata, and whether media preprocessing is include
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import statistics
 import subprocess
 import sys
+import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -38,35 +41,39 @@ def _git_sha(repo_root: Path) -> str:
         return "unknown"
 
 
-def _query_vram_kb(device: str) -> Optional[int]:
-    if device == "metax":
-        try:
+def _query_vram_kb(device: str, device_index: int) -> Optional[int]:
+    try:
+        if device == "metax":
             out = subprocess.check_output(
-                ["mx-smi", "--show-memory"], text=True, stderr=subprocess.DEVNULL
+                ["mx-smi", "--show-memory", "-i", str(device_index)],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
             )
             for line in out.splitlines():
                 if "vis_vram used" in line.lower():
-                    parts = line.split(":", 1)[-1].strip().split()
-                    if parts and parts[0].isdigit():
-                        return int(parts[0])
-        except Exception:
-            return None
-    elif device == "nvidia":
-        try:
+                    fields = line.split(":", 1)[-1].strip().split()
+                    if fields and fields[0].isdigit():
+                        unit = fields[1].lower() if len(fields) > 1 else "kb"
+                        scale = {"kb": 1, "kib": 1, "mb": 1024, "mib": 1024}.get(unit)
+                        return int(fields[0]) * scale if scale is not None else None
+        elif device in ("nvidia", "cuda"):
             out = subprocess.check_output(
                 [
                     "nvidia-smi",
+                    "-i",
+                    str(device_index),
                     "--query-gpu=memory.used",
                     "--format=csv,noheader,nounits",
                 ],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                timeout=2,
             ).strip()
-            first = out.splitlines()[0].strip()
-            if first.isdigit():
-                return int(first) * 1024
-        except Exception:
-            return None
+            if out.isdigit():
+                return int(out) * 1024
+    except (OSError, subprocess.SubprocessError):
+        return None
     return None
 
 
@@ -84,6 +91,92 @@ def _make_default_audio(duration_sec: float = 1.0, sr: int = 16000) -> np.ndarra
     return (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
 
 
+def _run_generation(
+    engine,
+    infinicore,
+    *,
+    input_ids,
+    mm_kwargs: dict,
+    max_new_tokens: int,
+    cache_config,
+    read_vram,
+    vram_sample_interval_ms: int,
+    clock=time.perf_counter,
+) -> Dict[str, Any]:
+    def forward(ids, past_len, **media):
+        seq_len = int(ids.shape[1])
+        total_len = past_len + seq_len
+        return engine.forward(
+            ids,
+            position_ids=infinicore.from_list(
+                [list(range(past_len, total_len))], dtype=infinicore.int64
+            ),
+            past_kv_lengths=infinicore.from_list([past_len], dtype=infinicore.int32),
+            total_kv_lengths=infinicore.from_list([total_len], dtype=infinicore.int32),
+            input_offsets=infinicore.from_list([0, seq_len], dtype=infinicore.int32),
+            cu_seqlens=infinicore.from_list([0, total_len], dtype=infinicore.int32),
+            temperature=1.0,
+            top_k=1,
+            top_p=1.0,
+            **media,
+        )
+
+    stop_polling = threading.Event()
+    sampled_peak_vram_kb = None
+
+    def poll_vram():
+        nonlocal sampled_peak_vram_kb
+        interval = vram_sample_interval_ms / 1000
+        while True:
+            sample_start = time.monotonic()
+            sample = read_vram()
+            if sample is not None:
+                sampled_peak_vram_kb = (
+                    sample
+                    if sampled_peak_vram_kb is None
+                    else max(sample, sampled_peak_vram_kb)
+                )
+            if stop_polling.wait(max(0, interval - (time.monotonic() - sample_start))):
+                return
+
+    engine.reset_cache(cache_config)
+    poller = threading.Thread(target=poll_vram, name="gemma4-vram-poll")
+    poller.start()
+    try:
+        t_start = clock()
+        next_token = forward(input_ids, 0, **mm_kwargs)
+        infinicore.sync_device()
+        t_first = clock()
+
+        past_len = int(input_ids.shape[1])
+        for _ in range(max_new_tokens - 1):
+            next_token = forward(next_token.view([1, 1]), past_len)
+            past_len += 1
+        if max_new_tokens > 1:
+            infinicore.sync_device()
+            t_last = clock()
+        else:
+            t_last = t_first
+    finally:
+        stop_polling.set()
+        poller.join()
+
+    ttft = t_first - t_start
+    decode = t_last - t_first
+    total = t_last - t_start
+    return {
+        "input_tokens": int(input_ids.shape[1]),
+        "generated_tokens": max_new_tokens,
+        "ttft_ms": ttft * 1000,
+        "prefill_ms": ttft * 1000,
+        "decode_ms": decode * 1000,
+        "total_ms": total * 1000,
+        "decode_tok_s": (max_new_tokens - 1) / decode if max_new_tokens > 1 else None,
+        "e2e_tok_s": max_new_tokens / total,
+        "sampled_peak_vram_kb": sampled_peak_vram_kb,
+    }
+
+
 def _bench_scenario(
     engine,
     infinicore,
@@ -95,107 +188,92 @@ def _bench_scenario(
     max_cache_len: int,
     warmup: int,
     runs: int,
-    device: str,
+    read_vram,
+    vram_sample_interval_ms: int,
     preprocess_ms: float,
+    media_profile: Optional[dict] = None,
 ) -> Dict[str, Any]:
     from infinilm.cache import StaticKVCacheConfig
-    from infinilm.infer_engine import GenerationConfig
 
     seq_len = int(input_ids.shape[1])
+    cache_config = StaticKVCacheConfig(max_batch_size=1, max_cache_len=max_cache_len)
+    token_ids_sha256 = hashlib.sha256(
+        np.asarray(input_ids.to_numpy(), dtype="<i8").tobytes()
+    ).hexdigest()
+    input_profile = {
+        "scenario": name,
+        "input_tokens": seq_len,
+        "input_token_ids_sha256": token_ids_sha256,
+        "media": media_profile,
+        "max_new_tokens": max_new_tokens,
+        "max_cache_len": max_cache_len,
+        "temperature": 1.0,
+        "top_k": 1,
+        "top_p": 1.0,
+    }
+    input_profile_sha256 = hashlib.sha256(
+        json.dumps(input_profile, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     raw_runs: List[Dict[str, Any]] = []
 
     for idx in range(warmup + runs):
-        # Measure prefill / TTFT (1 generated token).
-        engine.reset_cache(
-            StaticKVCacheConfig(max_batch_size=1, max_cache_len=max_cache_len)
+        metrics = _run_generation(
+            engine,
+            infinicore,
+            input_ids=input_ids,
+            mm_kwargs=mm_kwargs,
+            max_new_tokens=max_new_tokens,
+            cache_config=cache_config,
+            read_vram=read_vram,
+            vram_sample_interval_ms=vram_sample_interval_ms,
         )
-        t0 = time.perf_counter()
-        engine.generate(
-            input_ids,
-            GenerationConfig(
-                max_new_tokens=1,
-                temperature=1.0,
-                top_k=1,
-                top_p=1.0,
-                stop_on_eos=False,
-            ),
-            **mm_kwargs,
-        )
-        infinicore.sync_device()
-        t_prefill = time.perf_counter() - t0
-
-        # Measure full generation (prefill + max_new_tokens).
-        engine.reset_cache(
-            StaticKVCacheConfig(max_batch_size=1, max_cache_len=max_cache_len)
-        )
-        t1 = time.perf_counter()
-        out = engine.generate(
-            input_ids,
-            GenerationConfig(
-                max_new_tokens=max_new_tokens,
-                temperature=1.0,
-                top_k=1,
-                top_p=1.0,
-                stop_on_eos=False,
-            ),
-            **mm_kwargs,
-        )
-        infinicore.sync_device()
-        t_total = time.perf_counter() - t1
-
-        gen_count = len(out)
-        t_decode = max(t_total - t_prefill, 1e-6)
-        dec_tps = max(gen_count - 1, 1) / t_decode
-        e2e_tps = gen_count / max(t_total, 1e-6)
-        vram_kb = _query_vram_kb(device)
-
         if idx >= warmup:
-            raw_runs.append(
-                {
-                    "run": idx - warmup + 1,
-                    "input_tokens": seq_len,
-                    "generated_tokens": gen_count,
-                    "ttft_ms": round(t_prefill * 1000.0, 2),
-                    "prefill_ms": round(t_prefill * 1000.0, 2),
-                    "decode_ms": round(t_decode * 1000.0, 2),
-                    "total_ms": round(t_total * 1000.0, 2),
-                    "decode_tok_s": round(dec_tps, 2),
-                    "e2e_tok_s": round(e2e_tps, 2),
-                    "vram_kb": vram_kb,
-                }
-            )
+            raw_runs.append({"run": idx - warmup + 1, **metrics})
 
     summary = {
         "scenario": name,
         "input_tokens": seq_len,
         "generated_tokens": max_new_tokens,
+        "input_profile": input_profile,
+        "input_profile_sha256": input_profile_sha256,
         "includes_media_preprocessing": False,
         "media_preprocess_ms": round(preprocess_ms, 2),
         "median_ttft_ms": round(statistics.median(r["ttft_ms"] for r in raw_runs), 2),
         "median_prefill_ms": round(
             statistics.median(r["prefill_ms"] for r in raw_runs), 2
         ),
-        "median_decode_tok_s": round(
-            statistics.median(r["decode_tok_s"] for r in raw_runs), 2
+        "median_decode_ms": round(
+            statistics.median(r["decode_ms"] for r in raw_runs), 2
+        ),
+        "median_decode_tok_s": (
+            round(statistics.median(r["decode_tok_s"] for r in raw_runs), 2)
+            if max_new_tokens > 1
+            else None
         ),
         "median_e2e_tok_s": round(
             statistics.median(r["e2e_tok_s"] for r in raw_runs), 2
         ),
-        "peak_vram_kb": max(
-            (r["vram_kb"] for r in raw_runs if r["vram_kb"] is not None),
+        "sampled_peak_vram_kb": max(
+            (
+                r["sampled_peak_vram_kb"]
+                for r in raw_runs
+                if r["sampled_peak_vram_kb"] is not None
+            ),
             default=None,
         ),
         "raw_runs": raw_runs,
     }
     vram_gb = (
-        f"{summary['peak_vram_kb'] / (1024 * 1024):.2f} GB"
-        if summary["peak_vram_kb"] is not None
+        f"{summary['sampled_peak_vram_kb'] / (1024 * 1024):.2f} GB"
+        if summary["sampled_peak_vram_kb"] is not None
         else "N/A"
     )
+    decode_tps = summary["median_decode_tok_s"]
+    decode_label = f"{decode_tps:.2f} tok/s" if decode_tps is not None else "N/A"
     print(
         f"[{name}] in={seq_len} out={max_new_tokens} | "
         f"TTFT={summary['median_ttft_ms']:.1f} ms | "
-        f"Decode={summary['median_decode_tok_s']:.2f} tok/s | "
+        f"Decode={decode_label} | "
         f"E2E={summary['median_e2e_tok_s']:.2f} tok/s | "
         f"Preproc={summary['media_preprocess_ms']:.1f} ms (excluded) | "
         f"PeakVRAM={vram_gb}",
@@ -219,6 +297,10 @@ def main() -> None:
         type=str,
         default="metax",
         help="InfiniCore device type (e.g. metax, nvidia)",
+    )
+    parser.add_argument("--device-index", type=int, default=0, help="Device index")
+    parser.add_argument(
+        "--vram-sample-interval-ms", type=int, default=50, help="VRAM polling interval"
     )
     parser.add_argument(
         "--max-cache-len", type=int, default=4096, help="Static KV cache max length"
@@ -256,6 +338,22 @@ def main() -> None:
         help="Optional path to write full JSON benchmark record",
     )
     args = parser.parse_args()
+    if args.device_index < 0 or args.warmup < 0:
+        parser.error("device-index and warmup must be nonnegative")
+    if (
+        min(
+            args.text_prompt_len,
+            args.text_max_new,
+            args.mm_max_new,
+            args.runs,
+            args.max_cache_len,
+            args.vram_sample_interval_ms,
+        )
+        < 1
+    ):
+        parser.error(
+            "prompt length, generation lengths, runs, cache length, and polling interval must be positive"
+        )
 
     if os.environ.get("INFINI_OPS_TRACE_CALLS", "0") != "0":
         print(
@@ -281,11 +379,14 @@ def main() -> None:
     hf_proc = AutoProcessor.from_pretrained(args.model)
     proc = Gemma4UnifiedProcessor(args.model)
 
+    device = infinicore.device(args.device, args.device_index)
+    infinicore.set_device(device)
+    read_vram = partial(_query_vram_kb, args.device.lower(), args.device_index)
     t_load0 = time.perf_counter()
     engine = InferEngine(
         args.model,
-        device=infinicore.device(args.device, 0),
-        distributed_config=DistConfig(1),
+        device=device,
+        distributed_config=DistConfig(tp_device_ids=[args.device_index]),
         cache_config=StaticKVCacheConfig(
             max_batch_size=1, max_cache_len=args.max_cache_len
         ),
@@ -293,7 +394,7 @@ def main() -> None:
     )
     load_model_state_dict_by_file(engine, args.model, dtype=engine.dtype)
     load_sec = time.perf_counter() - t_load0
-    load_vram_kb = _query_vram_kb(args.device)
+    load_vram_kb = read_vram()
     print(
         f"Loaded {args.model} on {args.device} in {load_sec:.2f}s "
         f"(dtype={engine.dtype}, git={_git_sha(repo_root)[:8]})",
@@ -324,7 +425,8 @@ def main() -> None:
             max_cache_len=args.max_cache_len,
             warmup=args.warmup,
             runs=args.runs,
-            device=args.device,
+            read_vram=read_vram,
+            vram_sample_interval_ms=args.vram_sample_interval_ms,
             preprocess_ms=text_pre_ms,
         )
     )
@@ -368,8 +470,14 @@ def main() -> None:
             max_cache_len=args.max_cache_len,
             warmup=args.warmup,
             runs=args.runs,
-            device=args.device,
+            read_vram=read_vram,
+            vram_sample_interval_ms=args.vram_sample_interval_ms,
             preprocess_ms=img_pre_ms,
+            media_profile={
+                "mode": img.mode,
+                "size": img.size,
+                "sha256": hashlib.sha256(img.tobytes()).hexdigest(),
+            },
         )
     )
 
@@ -412,8 +520,16 @@ def main() -> None:
             max_cache_len=args.max_cache_len,
             warmup=args.warmup,
             runs=args.runs,
-            device=args.device,
+            read_vram=read_vram,
+            vram_sample_interval_ms=args.vram_sample_interval_ms,
             preprocess_ms=aud_pre_ms,
+            media_profile={
+                "sample_rate": 16000,
+                "samples": len(aud),
+                "sha256": hashlib.sha256(
+                    np.asarray(aud, dtype="<f4").tobytes()
+                ).hexdigest(),
+            },
         )
     )
 
@@ -422,6 +538,17 @@ def main() -> None:
         "model_path": args.model,
         "model_dtype": str(engine.dtype),
         "device": args.device,
+        "device_index": args.device_index,
+        "vram_sample_interval_ms": args.vram_sample_interval_ms,
+        "vram_measurement_method": "smi_polling",
+        "sampled_peak_vram_kb": max(
+            (
+                scenario["sampled_peak_vram_kb"]
+                for scenario in results
+                if scenario["sampled_peak_vram_kb"] is not None
+            ),
+            default=None,
+        ),
         "ops_config": args.ops_config,
         "infini_ops_trace_calls": os.environ.get("INFINI_OPS_TRACE_CALLS", "0"),
         "bf16_softcap_mode": os.environ.get(

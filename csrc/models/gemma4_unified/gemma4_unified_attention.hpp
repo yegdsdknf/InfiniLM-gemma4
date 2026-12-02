@@ -78,6 +78,20 @@ private:
     infinilm::runtime::Tensor cos_sin_cache_;
 };
 
+struct Gemma4UnifiedAttentionInputs {
+    infinilm::runtime::Tensor position_ids;
+    size_t cache_pos;
+    size_t total_seq_len;
+    size_t required_rope_len;
+};
+
+Gemma4UnifiedAttentionInputs prepare_gemma4_unified_attention_inputs(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &position_ids,
+    size_t seq_len,
+    size_t max_position_embeddings,
+    const global_state::AttentionMetadata &attn_meta);
+
 class Gemma4UnifiedAttention : public infinilm::weights::ModelWeights {
 public:
     Gemma4UnifiedAttention(infinilm::runtime::Runtime &runtime,
@@ -102,8 +116,7 @@ public:
     infinilm::runtime::Tensor forward(
         const infinilm::runtime::Tensor &position_ids,
         const infinilm::runtime::Tensor &hidden_states,
-        global_state::ForwardContext &forward_context,
-        const infinilm::runtime::Tensor *precomputed_mask = nullptr) const;
+        global_state::ForwardContext &forward_context) const;
 
     infinilm::runtime::Tensor build_attention_mask(
         infinilm::runtime::Runtime &runtime,
@@ -122,6 +135,14 @@ public:
     size_t sliding_window() const { return sliding_window_; }
 
 private:
+    friend class Gemma4UnifiedDecoderLayer;
+
+    infinilm::runtime::Tensor forward_prepared(
+        const Gemma4UnifiedAttentionInputs &inputs,
+        const infinilm::runtime::Tensor &hidden_states,
+        global_state::ForwardContext &forward_context,
+        const infinilm::runtime::Tensor *precomputed_mask) const;
+
     infinilm::runtime::Tensor apply_unweighted_v_norm_(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &v) const;
@@ -132,6 +153,7 @@ private:
     size_t num_attention_heads_{0};
     size_t num_key_value_heads_{0};
     size_t sliding_window_{1024};
+    size_t max_position_embeddings_;
     double rms_norm_eps_{1e-6};
     bool is_sliding_{true};
     bool use_k_eq_v_{false};

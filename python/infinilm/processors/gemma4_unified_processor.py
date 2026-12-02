@@ -8,6 +8,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 import numpy as np
 from typing_extensions import override
 
+from ..multimodal.multimodal import _reject_remote_media_url
 from .processor import InfinilmProcessor
 
 
@@ -171,6 +172,7 @@ def _to_numpy(value: Any) -> np.ndarray:
 
 def _load_audio_waveform(source: Any, target_sr: int = 16000) -> np.ndarray:
     """Load an audio path / BytesIO / array into a 1D float32 16kHz waveform."""
+    _reject_remote_media_url(source)
     if isinstance(source, np.ndarray):
         return np.asarray(source, dtype=np.float32).reshape(-1)
     if isinstance(source, (list, tuple)):
@@ -721,14 +723,12 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
     ) -> dict:
         from .. import _core as infinicore
 
-        if not scheduler_output.scheduled_requests:
-            raise RuntimeError(
-                "build_model_inputs called with empty scheduled_requests"
-            )
         if len(scheduler_output.scheduled_requests) != 1:
-            raise NotImplementedError(
-                "Gemma4UnifiedProcessor static scheduler path currently supports batch_size == 1"
+            raise ValueError(
+                "Gemma4UnifiedProcessor requires exactly one scheduled request (batch_size == 1)"
             )
+        if getattr(scheduler_output, "cache_capacity", 1) != 1:
+            raise ValueError("Gemma4UnifiedProcessor requires cache_capacity == 1")
 
         req = scheduler_output.scheduled_requests[0]
         mm_kwargs: dict = {}
@@ -785,13 +785,11 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
             )
 
         row = int(getattr(scheduler_output, "physical_row", 0))
-        cache_capacity = int(getattr(scheduler_output, "cache_capacity", 1))
         cache_row_length = int(
             getattr(scheduler_output, "cache_row_length", total_kv_len)
         )
         if (
-            row < 0
-            or row >= cache_capacity
+            row != 0
             or cache_row_length <= 0
             or past_kv_len < 0
             or compute_len <= 0
@@ -799,11 +797,6 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
             or total_kv_len > cache_row_length
         ):
             raise ValueError("static scheduler supplied an invalid cache row")
-
-        slot_mapping = [
-            row * cache_row_length + past_kv_len + offset
-            for offset in range(compute_len)
-        ]
 
         return {
             "input_ids": input_ids,
@@ -820,16 +813,8 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
             "cu_seqlens": infinicore.from_list(
                 [0, total_kv_len], dtype=infinicore.int32
             ),
-            "block_tables": (
-                infinicore.from_list([[row]], dtype=infinicore.int32)
-                if cache_capacity > 1
-                else None
-            ),
-            "slot_mapping": (
-                infinicore.from_list(slot_mapping, dtype=infinicore.int64)
-                if cache_capacity > 1
-                else None
-            ),
+            "block_tables": None,
+            "slot_mapping": None,
             "temperature": temperature,
             "top_k": top_k,
             "top_p": top_p,

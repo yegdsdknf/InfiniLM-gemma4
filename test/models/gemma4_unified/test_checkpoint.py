@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 from _common import (
+    Gemma4UnifiedTestCase,
     detect_test_device,
     expected_weight_shapes,
     has_native_infinilm,
@@ -16,7 +17,7 @@ from _common import (
 )
 
 
-class TestGemma4UnifiedCheckpoint(unittest.TestCase):
+class TestGemma4UnifiedCheckpoint(Gemma4UnifiedTestCase):
     def test_remapper_contract_and_guards(self):
         from infinilm.modeling_utils import _WEIGHT_REMAPPER, _remap_gemma4_unified
 

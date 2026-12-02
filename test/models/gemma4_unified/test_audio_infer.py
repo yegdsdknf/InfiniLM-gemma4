@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 from _common import (
+    Gemma4UnifiedTestCase,
     detect_test_device,
     has_native_infinilm,
     make_tiny_unified_config,
@@ -20,7 +21,75 @@ from _common import (
 )
 
 
-class TestGemma4UnifiedAudioInfer(unittest.TestCase):
+class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
+    def test_remote_audio_is_rejected(self):
+        from infinilm.multimodal.multimodal import resolve_multimodal_inputs
+        from infinilm.processors.gemma4_unified_processor import _load_audio_waveform
+
+        http = "http://example.test/audio.wav"
+        https = "  HtTpS://example.test/audio.wav  "
+        for item in (
+            {"type": "audio_url", "audio_url": {"url": http}},
+            {"type": "audio", "audio": https},
+        ):
+            with self.subTest(item=item):
+                with self.assertRaisesRegex(ValueError, r"Remote HTTP\(S\) media URLs"):
+                    resolve_multimodal_inputs([{"role": "user", "content": [item]}])
+        for source in (http, https):
+            with self.subTest(source=source):
+                with self.assertRaisesRegex(ValueError, r"Remote HTTP\(S\) media URLs"):
+                    _load_audio_waveform(source)
+
+    def test_multiturn_media_extraction_and_template_normalization(self):
+        from infinilm.multimodal.multimodal import resolve_multimodal_inputs
+        from infinilm.processors.gemma4_unified_processor import (
+            _load_audio_waveform,
+            normalize_gemma4_chat_messages,
+        )
+        from PIL import Image
+
+        image = Image.new("RGB", (3, 2), "red")
+        png = io.BytesIO()
+        image.save(png, format="PNG")
+        image_uri = "data:image/png;base64," + base64.b64encode(png.getvalue()).decode()
+        waveform, wav_b64 = self._make_real_test_audio_and_wav_b64()
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image_uri}},
+                    {"type": "text", "text": "Describe the image."},
+                ],
+            },
+            {"role": "assistant", "content": "It is red."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Now describe this clip."},
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": wav_b64, "format": "wav"},
+                    },
+                ],
+            },
+        ]
+        media = resolve_multimodal_inputs(messages)
+        self.assertEqual([im.size for im in media["images"]], [(3, 2)])
+        self.assertEqual(media["images"][0].getpixel((0, 0)), (255, 0, 0))
+        self.assertEqual(len(media["audios"]), 1)
+        np.testing.assert_array_equal(
+            _load_audio_waveform(media["audios"][0]), waveform
+        )
+
+        normalized = normalize_gemma4_chat_messages(messages)
+        self.assertEqual(normalized[0]["content"][0], {"type": "image"})
+        self.assertEqual(normalized[0]["content"][1], messages[0]["content"][1])
+        self.assertEqual(normalized[1], messages[1])
+        self.assertEqual(normalized[2]["content"][0], messages[2]["content"][0])
+        self.assertEqual(normalized[2]["content"][1], {"type": "audio"})
+        self.assertEqual(messages[0]["content"][0]["image_url"]["url"], image_uri)
+        self.assertEqual(messages[2]["content"][1]["input_audio"]["data"], wav_b64)
+
     def test_raw_waveform_framing_edge_cases(self):
         from infinilm.processors.gemma4_unified_processor import (
             compact_valid_audio_frames,
@@ -450,9 +519,10 @@ class TestGemma4UnifiedAudioInfer(unittest.TestCase):
                 "sampling_params=SamplingParams(max_tokens=2, temperature=1.0, top_k=1, top_p=1.0)); "
                 "os._exit(0)"
             )
-            run_device_trace_subprocess(
+            records = run_device_trace_subprocess(
                 script,
                 expected_device=device_type,
+                detailed=True,
                 required_ops=(
                     "Embedding",
                     "RmsNorm",
@@ -464,6 +534,19 @@ class TestGemma4UnifiedAudioInfer(unittest.TestCase):
                     "Sigmoid",
                     "Argmax",
                 ),
+            )
+            # Dense projection submits its weight in [input_dim, output_dim] order.
+            self.assertTrue(
+                any(
+                    record["operator_name"] == "Gemm"
+                    and any(
+                        tensor["shape"] == [640, 3840]
+                        and tensor["device"].lower() == device_type.lower()
+                        for tensor in record["tensors"]
+                    )
+                    for record in records
+                ),
+                "Missing on-device Gemm with the 640 x 3840 audio projection weight",
             )
 
     @unittest.skipUnless(
