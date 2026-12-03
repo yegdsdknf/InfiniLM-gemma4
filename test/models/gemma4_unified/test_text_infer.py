@@ -599,6 +599,9 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
                 self.assertNotIn(tid, {258883, 258882})
 
         del engine
+        import gc
+
+        gc.collect()
 
         # Device residency trace check on non-CPU accelerator (uses checkout PYTHONPATH).
         if device_type != "cpu":
@@ -707,48 +710,57 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
             .to(hf_device)
             .eval()
         )
-        suppress_tokens = [258883, 258882]
-        exact_matches = 0
-        for idx, ids in enumerate(encoded_prompts):
-            input_ids = torch.tensor([ids], dtype=torch.long, device=hf_device)
-            with torch.no_grad():
-                gen = hf_model.generate(
-                    input_ids=input_ids,
-                    max_new_tokens=max_new,
-                    do_sample=False,
-                    eos_token_id=[1, 106, 50],
-                    suppress_tokens=suppress_tokens,
-                )
-            hf_ids = gen[0, len(ids) :].tolist()
-
-            def get_hf_logits_at_step(_k, hf_prefix, prompt_ids=ids):
-                step_ids = torch.tensor(
-                    [prompt_ids + hf_prefix], dtype=torch.long, device=hf_device
-                )
+        try:
+            suppress_tokens = [258883, 258882]
+            exact_matches = 0
+            for idx, ids in enumerate(encoded_prompts):
+                input_ids = torch.tensor([ids], dtype=torch.long, device=hf_device)
                 with torch.no_grad():
-                    logits = hf_model(
-                        input_ids=step_ids, use_cache=False, logits_to_keep=1
-                    ).logits[0, -1]
-                # Match the token eligibility used by HF generate().
-                logits[suppress_tokens] = -float("inf")
-                return logits
+                    gen = hf_model.generate(
+                        input_ids=input_ids,
+                        max_new_tokens=max_new,
+                        do_sample=False,
+                        eos_token_id=[1, 106, 50],
+                        suppress_tokens=suppress_tokens,
+                    )
+                hf_ids = gen[0, len(ids) :].tolist()
 
-            with self.subTest(prompt=idx):
-                exact_matches += assert_bf16_greedy_alignment_or_near_tie(
-                    infinilm_outputs[idx],
-                    hf_ids,
-                    get_hf_logits_at_step=get_hf_logits_at_step,
-                    max_top2_margin=0.5,
-                    label=f"Prompt {idx} ({FIXED_TEXT_PROMPTS[idx]!r})",
-                )
+                def get_hf_logits_at_step(
+                    _k, hf_prefix, prompt_ids=ids, model=hf_model
+                ):
+                    step_ids = torch.tensor(
+                        [prompt_ids + hf_prefix], dtype=torch.long, device=hf_device
+                    )
+                    with torch.no_grad():
+                        logits = model(
+                            input_ids=step_ids, use_cache=False, logits_to_keep=1
+                        ).logits[0, -1]
+                    # Match the token eligibility used by HF generate().
+                    logits[suppress_tokens] = -float("inf")
+                    return logits
 
-        min_exact_matches = int(len(encoded_prompts) * 0.9)
-        self.assertGreaterEqual(
-            exact_matches,
-            min_exact_matches,
-            f"Expected at least {min_exact_matches} exact greedy matches, "
-            f"got {exact_matches} of {len(encoded_prompts)}",
-        )
+                with self.subTest(prompt=idx):
+                    exact_matches += assert_bf16_greedy_alignment_or_near_tie(
+                        infinilm_outputs[idx],
+                        hf_ids,
+                        get_hf_logits_at_step=get_hf_logits_at_step,
+                        max_top2_margin=0.5,
+                        label=f"Prompt {idx} ({FIXED_TEXT_PROMPTS[idx]!r})",
+                    )
+
+            min_exact_matches = int(len(encoded_prompts) * 0.9)
+            self.assertGreaterEqual(
+                exact_matches,
+                min_exact_matches,
+                f"Expected at least {min_exact_matches} exact greedy matches, "
+                f"got {exact_matches} of {len(encoded_prompts)}",
+            )
+        finally:
+            get_hf_logits_at_step = None
+            hf_model = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

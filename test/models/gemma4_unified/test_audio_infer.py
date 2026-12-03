@@ -468,6 +468,8 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
         "Set GEMMA4_UNIFIED_MODEL_PATH to run real 12B audio LLM.chat smoke & trace",
     )
     def test_real_12b_audio_llm_chat_and_trace(self):
+        import gc
+
         from infinilm.llm import LLM, SamplingParams
 
         model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
@@ -483,25 +485,29 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
             max_cache_len=4096,
             static_cache_capacity=1,
         )
-        out = llm.chat(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_audio",
-                            "input_audio": {"data": wav_b64, "format": "wav"},
-                        },
-                        {"type": "text", "text": prompt_text},
-                    ],
-                }
-            ],
-            sampling_params=SamplingParams(
-                max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
-            ),
-        )
-        self.assertGreater(len(out[0].outputs[0].token_ids), 0)
-        del llm
+        try:
+            out = llm.chat(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_audio",
+                                "input_audio": {"data": wav_b64, "format": "wav"},
+                            },
+                            {"type": "text", "text": prompt_text},
+                        ],
+                    }
+                ],
+                sampling_params=SamplingParams(
+                    max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
+                ),
+            )
+            self.assertGreater(len(out[0].outputs[0].token_ids), 0)
+        finally:
+            llm.close()
+            del llm
+            gc.collect()
 
         if device_type != "cpu":
             script = (
@@ -578,28 +584,33 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
             max_cache_len=4096,
             static_cache_capacity=1,
         )
-        out = llm.chat(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "audio_url",
-                            "audio_url": {"url": f"data:audio/wav;base64,{wav_b64}"},
-                        },
-                        {"type": "text", "text": prompt_text},
-                    ],
-                }
-            ],
-            sampling_params=SamplingParams(
-                max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
-            ),
-        )
-        inf_ids = list(out[0].outputs[0].token_ids)
-        del llm
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        try:
+            out = llm.chat(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "audio_url",
+                                "audio_url": {
+                                    "url": f"data:audio/wav;base64,{wav_b64}"
+                                },
+                            },
+                            {"type": "text", "text": prompt_text},
+                        ],
+                    }
+                ],
+                sampling_params=SamplingParams(
+                    max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
+                ),
+            )
+            inf_ids = list(out[0].outputs[0].token_ids)
+        finally:
+            llm.close()
+            del llm
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         hf_proc = AutoProcessor.from_pretrained(model_path)
         hf_device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -610,65 +621,72 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
             .to(hf_device)
             .eval()
         )
-        txt = hf_proc.apply_chat_template(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "audio"},
-                        {"type": "text", "text": prompt_text},
-                    ],
-                }
-            ],
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-        enc = hf_proc(text=txt, audio=[wav], return_tensors="pt")
-        enc = {
-            k: (
-                v.to(hf_device, dtype=torch.bfloat16)
-                if v.is_floating_point()
-                else v.to(hf_device)
+        try:
+            txt = hf_proc.apply_chat_template(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "audio"},
+                            {"type": "text", "text": prompt_text},
+                        ],
+                    }
+                ],
+                tokenize=False,
+                add_generation_prompt=True,
             )
-            for k, v in enc.items()
-        }
-        suppress_tokens = [258883, 258882]
-        with torch.no_grad():
-            gen = hf_model.generate(
-                **enc,
-                max_new_tokens=16,
-                do_sample=False,
-                eos_token_id=[1, 106, 50],
-                suppress_tokens=suppress_tokens,
-            )
-        hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
-
-        def get_hf_logits_at_step(k, hf_prefix):
-            inputs = dict(enc)
-            prompt_ids = enc["input_ids"]
-            inputs["input_ids"] = torch.cat(
-                (prompt_ids, prompt_ids.new_tensor([hf_prefix])), dim=1
-            )
-            for name, value in (("attention_mask", 1), ("mm_token_type_ids", 0)):
-                if name in enc:
-                    inputs[name] = torch.cat(
-                        (enc[name], enc[name].new_full((1, k), value)), dim=1
-                    )
+            enc = hf_proc(text=txt, audio=[wav], return_tensors="pt")
+            enc = {
+                k: (
+                    v.to(hf_device, dtype=torch.bfloat16)
+                    if v.is_floating_point()
+                    else v.to(hf_device)
+                )
+                for k, v in enc.items()
+            }
+            suppress_tokens = [258883, 258882]
             with torch.no_grad():
-                logits = hf_model(**inputs, use_cache=False, logits_to_keep=1).logits[
-                    0, -1
-                ]
-            # Match the token eligibility used by HF generate().
-            logits[suppress_tokens] = -float("inf")
-            return logits
+                gen = hf_model.generate(
+                    **enc,
+                    max_new_tokens=16,
+                    do_sample=False,
+                    eos_token_id=[1, 106, 50],
+                    suppress_tokens=suppress_tokens,
+                )
+            hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
 
-        assert_bf16_greedy_alignment_or_near_tie(
-            inf_ids,
-            hf_ids,
-            get_hf_logits_at_step=get_hf_logits_at_step,
-            max_top2_margin=0.5,
-            label="Audio greedy alignment",
-        )
+            def get_hf_logits_at_step(k, hf_prefix, model=hf_model):
+                inputs = dict(enc)
+                prompt_ids = enc["input_ids"]
+                inputs["input_ids"] = torch.cat(
+                    (prompt_ids, prompt_ids.new_tensor([hf_prefix])), dim=1
+                )
+                for name, value in (("attention_mask", 1), ("mm_token_type_ids", 0)):
+                    if name in enc:
+                        inputs[name] = torch.cat(
+                            (enc[name], enc[name].new_full((1, k), value)), dim=1
+                        )
+                with torch.no_grad():
+                    logits = model(**inputs, use_cache=False, logits_to_keep=1).logits[
+                        0, -1
+                    ]
+                # Match the token eligibility used by HF generate().
+                logits[suppress_tokens] = -float("inf")
+                return logits
+
+            assert_bf16_greedy_alignment_or_near_tie(
+                inf_ids,
+                hf_ids,
+                get_hf_logits_at_step=get_hf_logits_at_step,
+                max_top2_margin=0.5,
+                label="Audio greedy alignment",
+            )
+        finally:
+            get_hf_logits_at_step = None
+            hf_model = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

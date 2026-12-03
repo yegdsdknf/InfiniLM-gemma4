@@ -388,6 +388,8 @@ class TestGemma4UnifiedImageInfer(Gemma4UnifiedTestCase):
         "Set GEMMA4_UNIFIED_MODEL_PATH to run real 12B image LLM.chat smoke & trace",
     )
     def test_real_12b_image_llm_chat_and_trace(self):
+        import gc
+
         from infinilm.llm import LLM, SamplingParams
 
         model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
@@ -405,22 +407,26 @@ class TestGemma4UnifiedImageInfer(Gemma4UnifiedTestCase):
             max_cache_len=4096,
             static_cache_capacity=1,
         )
-        out = llm.chat(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": img_uri}},
-                        {"type": "text", "text": prompt_text},
-                    ],
-                }
-            ],
-            sampling_params=SamplingParams(
-                max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
-            ),
-        )
-        self.assertGreater(len(out[0].outputs[0].token_ids), 0)
-        del llm
+        try:
+            out = llm.chat(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_uri}},
+                            {"type": "text", "text": prompt_text},
+                        ],
+                    }
+                ],
+                sampling_params=SamplingParams(
+                    max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
+                ),
+            )
+            self.assertGreater(len(out[0].outputs[0].token_ids), 0)
+        finally:
+            llm.close()
+            del llm
+            gc.collect()
 
         if device_type != "cpu":
             script = (
@@ -484,25 +490,28 @@ class TestGemma4UnifiedImageInfer(Gemma4UnifiedTestCase):
             max_cache_len=4096,
             static_cache_capacity=1,
         )
-        out = llm.chat(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": img_uri}},
-                        {"type": "text", "text": prompt_text},
-                    ],
-                }
-            ],
-            sampling_params=SamplingParams(
-                max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
-            ),
-        )
-        inf_ids = list(out[0].outputs[0].token_ids)
-        del llm
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        try:
+            out = llm.chat(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_uri}},
+                            {"type": "text", "text": prompt_text},
+                        ],
+                    }
+                ],
+                sampling_params=SamplingParams(
+                    max_tokens=16, temperature=1.0, top_k=1, top_p=1.0
+                ),
+            )
+            inf_ids = list(out[0].outputs[0].token_ids)
+        finally:
+            llm.close()
+            del llm
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         hf_proc = AutoProcessor.from_pretrained(model_path)
         hf_device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -513,40 +522,48 @@ class TestGemma4UnifiedImageInfer(Gemma4UnifiedTestCase):
             .to(hf_device)
             .eval()
         )
-        txt = hf_proc.apply_chat_template(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image"},
-                        {"type": "text", "text": prompt_text},
-                    ],
-                }
-            ],
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-        enc = hf_proc(text=txt, images=[im], return_tensors="pt")
-        enc = {
-            k: (
-                v.to(hf_device, dtype=torch.bfloat16)
-                if v.is_floating_point()
-                else v.to(hf_device)
+        try:
+            txt = hf_proc.apply_chat_template(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image"},
+                            {"type": "text", "text": prompt_text},
+                        ],
+                    }
+                ],
+                tokenize=False,
+                add_generation_prompt=True,
             )
-            for k, v in enc.items()
-        }
-        with torch.no_grad():
-            gen = hf_model.generate(
-                **enc,
-                max_new_tokens=16,
-                do_sample=False,
-                eos_token_id=[1, 106, 50],
-                suppress_tokens=[258883, 258882],
+            enc = hf_proc(text=txt, images=[im], return_tensors="pt")
+            enc = {
+                k: (
+                    v.to(hf_device, dtype=torch.bfloat16)
+                    if v.is_floating_point()
+                    else v.to(hf_device)
+                )
+                for k, v in enc.items()
+            }
+            with torch.no_grad():
+                gen = hf_model.generate(
+                    **enc,
+                    max_new_tokens=16,
+                    do_sample=False,
+                    eos_token_id=[1, 106, 50],
+                    suppress_tokens=[258883, 258882],
+                )
+            hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
+            self.assertEqual(
+                inf_ids,
+                hf_ids,
+                f"Image greedy mismatch: InfiniLM={inf_ids} vs HF={hf_ids}",
             )
-        hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
-        self.assertEqual(
-            inf_ids, hf_ids, f"Image greedy mismatch: InfiniLM={inf_ids} vs HF={hf_ids}"
-        )
+        finally:
+            del hf_model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
