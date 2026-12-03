@@ -15,6 +15,7 @@ from _common import (
     detect_test_device,
     device_trace_log_path,
     has_native_infinilm,
+    load_checkpoint_generation_ids,
     make_tiny_unified_config,
     run_device_trace_subprocess,
     write_synthetic_checkpoint,
@@ -545,13 +546,14 @@ class TestGemma4UnifiedImageInfer(Gemma4UnifiedTestCase):
                 )
                 for k, v in enc.items()
             }
+            eos_token_id, suppress_tokens = load_checkpoint_generation_ids(model_path)
             with torch.no_grad():
                 gen = hf_model.generate(
                     **enc,
                     max_new_tokens=16,
                     do_sample=False,
-                    eos_token_id=[1, 106, 50],
-                    suppress_tokens=[258883, 258882],
+                    eos_token_id=eos_token_id,
+                    suppress_tokens=suppress_tokens,
                 )
             hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
             self.assertEqual(

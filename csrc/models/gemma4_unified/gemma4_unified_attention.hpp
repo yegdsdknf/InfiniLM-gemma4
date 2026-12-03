@@ -132,7 +132,7 @@ public:
     size_t head_dim() const { return head_dim_; }
     size_t num_attention_heads() const { return num_attention_heads_; }
     size_t num_key_value_heads() const { return num_key_value_heads_; }
-    size_t sliding_window() const { return sliding_window_; }
+    size_t kv_window_start(size_t cache_pos) const;
 
 private:
     friend class Gemma4UnifiedDecoderLayer;

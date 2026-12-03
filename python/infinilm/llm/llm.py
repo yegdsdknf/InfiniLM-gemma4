@@ -106,27 +106,34 @@ class LLMEngine:
         self.config = config
         self._async_abort_owner = False
         hf_config = read_hf_config(config.model_path)
-        if (
-            hf_config.get("model_type") == "gemma4_unified"
-            and config.cache_type == "static"
-        ):
-            if config.static_cache_capacity != 1:
-                raise ValueError("gemma4_unified requires static_cache_capacity == 1")
+        if hf_config.get("model_type") == "gemma4_unified":
             text_config = hf_config.get("text_config")
-            if (
-                isinstance(text_config, dict)
-                and "max_position_embeddings" in text_config
-            ):
-                max_position_embeddings = text_config["max_position_embeddings"]
-            else:
-                max_position_embeddings = hf_config.get("max_position_embeddings")
-            if max_position_embeddings is not None and config.max_cache_len > int(
-                max_position_embeddings
-            ):
+            if not isinstance(text_config, dict):
+                text_config = {}
+            bidirectional = text_config.get(
+                "use_bidirectional_attention",
+                hf_config.get("use_bidirectional_attention", "vision"),
+            )
+            if bidirectional == "all" and config.enable_prefix_caching:
                 raise ValueError(
-                    f"gemma4_unified static max_cache_len ({config.max_cache_len}) "
-                    f"must not exceed max_position_embeddings ({max_position_embeddings})"
+                    "Prefix caching is not supported for gemma4_unified with "
+                    "use_bidirectional_attention='all'"
                 )
+            if config.cache_type == "static":
+                if config.static_cache_capacity != 1:
+                    raise ValueError(
+                        "gemma4_unified requires static_cache_capacity == 1"
+                    )
+                max_position_embeddings = text_config.get(
+                    "max_position_embeddings", hf_config.get("max_position_embeddings")
+                )
+                if max_position_embeddings is not None and config.max_cache_len > int(
+                    max_position_embeddings
+                ):
+                    raise ValueError(
+                        f"gemma4_unified static max_cache_len ({config.max_cache_len}) "
+                        f"must not exceed max_position_embeddings ({max_position_embeddings})"
+                    )
         has_mamba_cache = model_uses_mamba_cache(hf_config)
         if has_mamba_cache and config.enable_prefix_caching:
             model_type = hf_config["model_type"]

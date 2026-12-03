@@ -17,6 +17,7 @@ from _common import (
     detect_test_device,
     device_trace_log_path,
     has_native_infinilm,
+    load_checkpoint_generation_ids,
     make_tiny_unified_config,
     run_device_trace_subprocess,
     write_synthetic_checkpoint,
@@ -24,6 +25,20 @@ from _common import (
 
 
 class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
+    def test_stereo_waveform_downmix_matches_wav(self):
+        from infinilm.processors.gemma4_unified_processor import _load_audio_waveform
+
+        stereo = np.tile(np.array([1, -1], dtype=np.float32), (640, 1))
+        wav = io.BytesIO()
+        with wave.open(wav, "wb") as output:
+            output.setparams((2, 2, 16000, 0, "NONE", "not compressed"))
+            output.writeframes((stereo * 32767).astype("<i2").tobytes())
+        for source in (stereo, stereo.tolist(), (stereo, 16000), wav):
+            with self.subTest(source_type=type(source).__name__):
+                mono = _load_audio_waveform(source)
+                self.assertEqual(mono.dtype, np.float32)
+                np.testing.assert_array_equal(mono, np.zeros(640, dtype=np.float32))
+
     def test_remote_audio_is_rejected(self):
         from infinilm.multimodal.multimodal import resolve_multimodal_inputs
         from infinilm.processors.gemma4_unified_processor import _load_audio_waveform
@@ -644,13 +659,13 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
                 )
                 for k, v in enc.items()
             }
-            suppress_tokens = [258883, 258882]
+            eos_token_id, suppress_tokens = load_checkpoint_generation_ids(model_path)
             with torch.no_grad():
                 gen = hf_model.generate(
                     **enc,
                     max_new_tokens=16,
                     do_sample=False,
-                    eos_token_id=[1, 106, 50],
+                    eos_token_id=eos_token_id,
                     suppress_tokens=suppress_tokens,
                     output_scores=True,
                     return_dict_in_generate=True,

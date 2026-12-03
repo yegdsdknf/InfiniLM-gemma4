@@ -289,7 +289,7 @@ def main() -> None:
     parser.add_argument(
         "--model",
         type=str,
-        default="/data/models/gemma-4-12B-it",
+        default=os.environ.get("GEMMA4_UNIFIED_MODEL_PATH"),
         help="Path to local google/gemma-4-12B-it checkpoint directory",
     )
     parser.add_argument(
@@ -338,6 +338,8 @@ def main() -> None:
         help="Optional path to write full JSON benchmark record",
     )
     args = parser.parse_args()
+    if not args.model:
+        parser.error("--model (or GEMMA4_UNIFIED_MODEL_PATH) is required")
     if args.device_index < 0 or args.warmup < 0:
         parser.error("device-index and warmup must be nonnegative")
     if (
@@ -409,9 +411,11 @@ def main() -> None:
         "The quick brown fox jumps over the lazy dog near the quiet river. ",
         add_special_tokens=False,
     )
-    prompt_ids = [2] + (base_ids * (args.text_prompt_len // len(base_ids) + 1))[
-        : args.text_prompt_len - 1
-    ]
+    bos_id = hf_proc.tokenizer.bos_token_id
+    prompt_ids = ([int(bos_id)] if bos_id is not None else []) + base_ids * (
+        args.text_prompt_len // len(base_ids) + 1
+    )
+    prompt_ids = prompt_ids[: args.text_prompt_len]
     text_in = infinicore.from_list([prompt_ids], dtype=infinicore.int64)
     text_pre_ms = (time.perf_counter() - t_pre0) * 1000.0
     results.append(

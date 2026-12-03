@@ -171,16 +171,21 @@ def _to_numpy(value: Any) -> np.ndarray:
 
 
 def _load_audio_waveform(source: Any, target_sr: int = 16000) -> np.ndarray:
-    """Load an audio path / BytesIO / array into a 1D float32 16kHz waveform."""
+    """Load an audio path / BytesIO / array into a 1D float32 waveform at target_sr.
+
+    2D arrays use [num_samples, num_channels] and downmix via mean(axis=-1).
+    """
     _reject_remote_media_url(source)
-    if isinstance(source, np.ndarray):
-        return np.asarray(source, dtype=np.float32).reshape(-1)
-    if isinstance(source, (list, tuple)):
-        if len(source) == 2 and isinstance(source[1], (int, float)):
-            # (waveform, sample_rate) tuple
-            wav, sr = np.asarray(source[0], dtype=np.float32), int(source[1])
-            return _resample_mono(wav, sr, target_sr)
-        return np.asarray(source, dtype=np.float32).reshape(-1)
+    if isinstance(source, (np.ndarray, list, tuple)):
+        sr = target_sr
+        if (
+            isinstance(source, (list, tuple))
+            and len(source) == 2
+            and isinstance(source[1], (int, float))
+            and not np.isscalar(source[0])
+        ):
+            source, sr = source
+        return _resample_mono(np.asarray(source, dtype=np.float32), int(sr), target_sr)
 
     # File path or BytesIO
     try:
@@ -537,9 +542,20 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
         text_cfg = self.config.get("text_config") or {}
         vision_cfg = self.config.get("vision_config") or {}
         audio_cfg = self.config.get("audio_config") or {}
-        model_patch_size = int(vision_cfg.get("model_patch_size", 48))
+        patch_size = int(vision_cfg.get("patch_size", 16))
+        pooling_kernel_size = int(vision_cfg.get("pooling_kernel_size", 3))
+        model_patch_size = (
+            int(vision_cfg["model_patch_size"])
+            if vision_cfg.get("model_patch_size") is not None
+            else patch_size * pooling_kernel_size
+        )
         self.raw_patch_dim = model_patch_size * model_patch_size * 3
-        self.audio_frame_dim = int(audio_cfg.get("output_proj_dims", 640))
+        audio_embed_dim = int(audio_cfg.get("audio_embed_dim", 640))
+        self.audio_frame_dim = (
+            int(audio_cfg["output_proj_dims"])
+            if audio_cfg.get("output_proj_dims") is not None
+            else audio_embed_dim
+        )
         self.model_dtype_name = str(
             text_cfg.get("dtype")
             or text_cfg.get("torch_dtype")
@@ -734,19 +750,8 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
         mm_kwargs: dict = {}
 
         if scheduler_output.is_prefill:
-            req_tokens = req.get_input_tokens()
             prefix_hit_len = int(getattr(scheduler_output, "prefix_hit_len", 0))
-            tokens_to_compute = req_tokens[prefix_hit_len:]
             past_kv_len = prefix_hit_len
-            total_kv_len = len(req_tokens)
-            compute_len = len(tokens_to_compute)
-            input_ids = infinicore.from_list(
-                [tokens_to_compute], dtype=infinicore.int64
-            )
-            position_ids = infinicore.from_list(
-                [list(range(prefix_hit_len, total_kv_len))],
-                dtype=infinicore.int64,
-            )
             if req.processed_inputs is not None:
                 prepared = self.prepare_infer_inputs(
                     req.processed_inputs,
@@ -769,6 +774,18 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
                 ):
                     if key in prepared:
                         mm_kwargs[key] = prepared[key]
+            else:
+                req_tokens = req.get_input_tokens()
+                tokens_to_compute = req_tokens[prefix_hit_len:]
+                total_kv_len = len(req_tokens)
+                compute_len = len(tokens_to_compute)
+                input_ids = infinicore.from_list(
+                    [tokens_to_compute], dtype=infinicore.int64
+                )
+                position_ids = infinicore.from_list(
+                    [list(range(prefix_hit_len, total_kv_len))],
+                    dtype=infinicore.int64,
+                )
         else:
             total_kv_len = req.get_total_length()
             current_position = total_kv_len - 1

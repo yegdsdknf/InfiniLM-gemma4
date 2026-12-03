@@ -22,6 +22,21 @@ if str(PYTHON_ROOT) not in sys.path:
     sys.path.insert(0, str(PYTHON_ROOT))
 
 
+def load_checkpoint_generation_ids(model_path):
+    """Read EOS and suppression IDs, preferring generation settings per field."""
+    model_path = Path(model_path)
+    config = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+    generation_path = model_path / "generation_config.json"
+    if generation_path.is_file():
+        config.update(json.loads(generation_path.read_text(encoding="utf-8")))
+    eos = config.get("eos_token_id")
+    if isinstance(eos, int):
+        eos = [eos]
+    return [int(i) for i in eos or []], [
+        int(i) for i in config.get("suppress_tokens") or []
+    ]
+
+
 def has_native_infinilm() -> bool:
     try:
         import _infinilm  # noqa: F401

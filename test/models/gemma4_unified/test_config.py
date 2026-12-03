@@ -18,6 +18,7 @@ from _common import (
     device_trace_log_path,
     expected_weight_shapes,
     has_native_infinilm,
+    load_checkpoint_generation_ids,
     make_official_12b_config,
     make_tiny_unified_config,
     parse_infini_ops_trace_records,
@@ -89,6 +90,33 @@ class TestGemma4UnifiedConfig(Gemma4UnifiedTestCase):
                         inf_ids, hf_ids, get_hf_logits_at_step=get_logits
                     )
                 get_logits.assert_not_called()
+
+    def test_checkpoint_generation_ids(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir)
+            (path / "config.json").write_text(
+                json.dumps({"eos_token_id": 0, "suppress_tokens": [8]})
+            )
+            self.assertEqual(load_checkpoint_generation_ids(path), ([0], [8]))
+            generation = path / "generation_config.json"
+            generation.write_text(json.dumps({"eos_token_id": [3, 4]}))
+            self.assertEqual(load_checkpoint_generation_ids(path), ([3, 4], [8]))
+            generation.write_text(json.dumps({"suppress_tokens": []}))
+            self.assertEqual(load_checkpoint_generation_ids(path), ([0], []))
+
+    def test_processor_derives_multimodal_dimensions(self):
+        from infinilm.processors.gemma4_unified_processor import Gemma4UnifiedProcessor
+
+        config = {
+            "vision_config": {"patch_size": 8, "pooling_kernel_size": 2},
+            "audio_config": {"audio_embed_dim": 320},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "config.json").write_text(json.dumps(config))
+            with patch.dict("sys.modules", {"transformers": Mock()}):
+                processor = Gemma4UnifiedProcessor(tmpdir)
+            self.assertEqual(processor.raw_patch_dim, 768)
+            self.assertEqual(processor.audio_frame_dim, 320)
 
     def test_official_12b_heterogeneous_spec(self):
         cfg = make_official_12b_config()
@@ -294,6 +322,39 @@ class TestGemma4UnifiedConfig(Gemma4UnifiedTestCase):
             self.assertIsNone(device_trace_log_path("text"))
             del os.environ[env_var]
             self.assertIsNone(device_trace_log_path("text"))
+
+    @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
+    def test_native_cache_length_bounds(self):
+        import infinilm._core as infinicore
+        from infinilm.cache import StaticKVCacheConfig
+        from infinilm.distributed import DistConfig
+        from infinilm.infer_engine import InferEngine
+
+        max_pos = 32
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "config.json").write_text(
+                json.dumps(make_tiny_unified_config(max_position_embeddings=max_pos))
+            )
+            engine = InferEngine(
+                tmpdir,
+                device=infinicore.device(detect_test_device(), 0),
+                distributed_config=DistConfig(1),
+                cache_config=StaticKVCacheConfig(max_batch_size=1, max_cache_len=8),
+                attention_backend="default",
+            )
+            for length in (0, int(np.iinfo(np.uintp).max), max_pos):
+                with self.subTest(length=length):
+                    engine.reset_cache(
+                        StaticKVCacheConfig(max_batch_size=1, max_cache_len=length)
+                    )
+                    for layer in engine.get_kv_cache()[0]:
+                        self.assertEqual(layer.shape[-2], max_pos)
+            with self.assertRaisesRegex(
+                ValueError, "max_cache_len must not exceed max_position_embeddings"
+            ):
+                engine.reset_cache(
+                    StaticKVCacheConfig(max_batch_size=1, max_cache_len=max_pos + 1)
+                )
 
     @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
     def test_native_registration_and_256k_config_parse(self):

@@ -510,6 +510,12 @@ void Gemma4UnifiedForConditionalGeneration::reset_cache(
             "Gemma4UnifiedForConditionalGeneration currently supports static_cache_capacity == 1 (max_batch_size == 1)");
     }
 
+    const size_t requested_len = static_cfg->max_cache_len();
+    if (requested_len != 0 && requested_len != std::numeric_limits<infinilm::runtime::Size>::max()
+        && requested_len > config_.max_position_embeddings) {
+        throw std::invalid_argument("Gemma4UnifiedForConditionalGeneration max_cache_len must not exceed max_position_embeddings");
+    }
+
     cache_config_ = cache_config->unique_copy();
     auto &kv_cache_vec = forward_context.kv_cache_vec;
     kv_cache_vec.clear();

@@ -246,10 +246,7 @@ infinilm::runtime::Tensor Gemma4UnifiedTextModel::forward_embeds(
         const size_t total_seq_len = attention_inputs.total_seq_len;
         if (first_sliding_layer_) {
             const auto &sa = first_sliding_layer_->self_attn();
-            size_t kv_start = 0;
-            if (sa->sliding_window() > 0 && cache_pos + 1 > sa->sliding_window()) {
-                kv_start = cache_pos + 1 - sa->sliding_window();
-            }
+            const size_t kv_start = sa->kv_window_start(cache_pos);
             sliding_mask = sa->build_attention_mask(
                 runtime, seq_len, total_seq_len - kv_start, cache_pos, kv_start,
                 inputs_embeds->dtype(), forward_context.mm_metadata);

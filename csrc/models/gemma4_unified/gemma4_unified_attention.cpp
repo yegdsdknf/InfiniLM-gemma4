@@ -389,6 +389,13 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::apply_unweighted_v_norm_(
     return out;
 }
 
+size_t Gemma4UnifiedAttention::kv_window_start(size_t cache_pos) const {
+    if (is_sliding_ && sliding_window_ > 0 && cache_pos + 1 > sliding_window_) {
+        return cache_pos + 1 - sliding_window_;
+    }
+    return 0;
+}
+
 infinilm::runtime::Tensor Gemma4UnifiedAttention::build_attention_mask(
     infinilm::runtime::Runtime &runtime,
     size_t seq_len,
@@ -585,10 +592,7 @@ infinilm::runtime::Tensor Gemma4UnifiedAttention::forward_prepared(
     }
 
     // 5. Slice active KV window (Sliding layers read only [kv_start, total_seq_len)).
-    size_t kv_start = 0;
-    if (is_sliding_ && sliding_window_ > 0 && cache_pos + 1 > sliding_window_) {
-        kv_start = cache_pos + 1 - sliding_window_;
-    }
+    const size_t kv_start = kv_window_start(cache_pos);
     const size_t kv_len = total_seq_len - kv_start;
     auto k_active = k_cache_all->narrow({{2, kv_start, kv_len}}); // [B, num_kv, kv_len, D]
     auto v_active = v_cache_all->narrow({{2, kv_start, kv_len}}); // [B, num_kv, kv_len, D]

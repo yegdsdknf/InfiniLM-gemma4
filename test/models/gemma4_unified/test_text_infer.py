@@ -14,6 +14,7 @@ from _common import (
     detect_test_device,
     device_trace_log_path,
     has_native_infinilm,
+    load_checkpoint_generation_ids,
     make_tiny_unified_config,
     run_device_trace_subprocess,
     write_synthetic_checkpoint,
@@ -91,6 +92,47 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
                     "attention_mask": np.array([[0, 0, 0]], dtype=np.int64),
                 }
             )
+
+    def test_prefix_caching_requires_causal_text(self):
+        from unittest.mock import patch
+
+        from infinilm.config.engine_config import EngineConfig
+        from infinilm.llm import llm
+
+        for text_config, top_level, caching, rejected in (
+            ({"use_bidirectional_attention": "all"}, "vision", True, True),
+            (None, "all", True, True),
+            ({"use_bidirectional_attention": "all"}, "vision", False, False),
+            ({"use_bidirectional_attention": "vision"}, "all", True, False),
+        ):
+            with self.subTest(
+                text_config=text_config, top_level=top_level, caching=caching
+            ):
+                config = EngineConfig(
+                    model_path=".", cache_type="static", enable_prefix_caching=caching
+                )
+                hf_config = {
+                    "model_type": "gemma4_unified",
+                    "text_config": text_config,
+                    "use_bidirectional_attention": top_level,
+                }
+                with (
+                    patch.object(llm, "read_hf_config", return_value=hf_config),
+                    patch.object(llm, "ModelRunner") as runner,
+                    patch.object(llm, "StaticScheduler") as scheduler,
+                ):
+                    if rejected:
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            "Prefix caching.*use_bidirectional_attention='all'",
+                        ):
+                            llm.LLMEngine(config)
+                        runner.assert_not_called()
+                        scheduler.assert_not_called()
+                    else:
+                        llm.LLMEngine(config)
+                        runner.assert_called_once_with(config)
+                        scheduler.assert_called_once()
 
     def test_llm_engine_rejects_static_cache_capacity_two_before_construction(self):
         import json
@@ -573,6 +615,7 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
         )
         load_model_state_dict_by_file(engine, model_path, dtype=engine.dtype)
 
+        _, suppress_tokens = load_checkpoint_generation_ids(model_path)
         for prompt in FIXED_TEXT_PROMPTS:
             chat_prompt = tokenizer.apply_chat_template(
                 [{"role": "user", "content": prompt}],
@@ -596,7 +639,7 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
             gen_ids = [int(t.to_numpy()[0]) for t in out]
             self.assertGreater(len(gen_ids), 0)
             for tid in gen_ids:
-                self.assertNotIn(tid, {258883, 258882})
+                self.assertNotIn(tid, suppress_tokens)
 
         del engine
         import gc
@@ -711,7 +754,7 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
             .eval()
         )
         try:
-            suppress_tokens = [258883, 258882]
+            eos_token_id, suppress_tokens = load_checkpoint_generation_ids(model_path)
             exact_matches = 0
             for idx, ids in enumerate(encoded_prompts):
                 input_ids = torch.tensor([ids], dtype=torch.long, device=hf_device)
@@ -720,7 +763,7 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
                         input_ids=input_ids,
                         max_new_tokens=max_new,
                         do_sample=False,
-                        eos_token_id=[1, 106, 50],
+                        eos_token_id=eos_token_id,
                         suppress_tokens=suppress_tokens,
                         output_scores=True,
                         return_dict_in_generate=True,
