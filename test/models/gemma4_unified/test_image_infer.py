@@ -13,6 +13,7 @@ import numpy as np
 from _common import (
     Gemma4UnifiedTestCase,
     detect_test_device,
+    device_trace_log_path,
     has_native_infinilm,
     make_tiny_unified_config,
     run_device_trace_subprocess,
@@ -440,6 +441,7 @@ class TestGemma4UnifiedImageInfer(Gemma4UnifiedTestCase):
             run_device_trace_subprocess(
                 script,
                 expected_device=device_type,
+                save_log_path=device_trace_log_path("image"),
                 required_ops=(
                     "LayerNorm",
                     "Embedding",
@@ -542,8 +544,6 @@ class TestGemma4UnifiedImageInfer(Gemma4UnifiedTestCase):
                 suppress_tokens=[258883, 258882],
             )
         hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
-        if hf_ids and hf_ids[-1] in (1, 106, 50) and len(inf_ids) == len(hf_ids) - 1:
-            hf_ids = hf_ids[:-1]
         self.assertEqual(
             inf_ids, hf_ids, f"Image greedy mismatch: InfiniLM={inf_ids} vs HF={hf_ids}"
         )

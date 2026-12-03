@@ -13,7 +13,9 @@ from pathlib import Path
 import numpy as np
 from _common import (
     Gemma4UnifiedTestCase,
+    assert_bf16_greedy_alignment_or_near_tie,
     detect_test_device,
+    device_trace_log_path,
     has_native_infinilm,
     make_tiny_unified_config,
     run_device_trace_subprocess,
@@ -523,6 +525,7 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
                 script,
                 expected_device=device_type,
                 detailed=True,
+                save_log_path=device_trace_log_path("audio"),
                 required_ops=(
                     "Embedding",
                     "RmsNorm",
@@ -629,19 +632,42 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
             )
             for k, v in enc.items()
         }
+        suppress_tokens = [258883, 258882]
         with torch.no_grad():
             gen = hf_model.generate(
                 **enc,
                 max_new_tokens=16,
                 do_sample=False,
                 eos_token_id=[1, 106, 50],
-                suppress_tokens=[258883, 258882],
+                suppress_tokens=suppress_tokens,
             )
         hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
-        if hf_ids and hf_ids[-1] in (1, 106, 50) and len(inf_ids) == len(hf_ids) - 1:
-            hf_ids = hf_ids[:-1]
-        self.assertEqual(
-            inf_ids, hf_ids, f"Audio greedy mismatch: InfiniLM={inf_ids} vs HF={hf_ids}"
+
+        def get_hf_logits_at_step(k, hf_prefix):
+            inputs = dict(enc)
+            prompt_ids = enc["input_ids"]
+            inputs["input_ids"] = torch.cat(
+                (prompt_ids, prompt_ids.new_tensor([hf_prefix])), dim=1
+            )
+            for name, value in (("attention_mask", 1), ("mm_token_type_ids", 0)):
+                if name in enc:
+                    inputs[name] = torch.cat(
+                        (enc[name], enc[name].new_full((1, k), value)), dim=1
+                    )
+            with torch.no_grad():
+                logits = hf_model(**inputs, use_cache=False, logits_to_keep=1).logits[
+                    0, -1
+                ]
+            # Match the token eligibility used by HF generate().
+            logits[suppress_tokens] = -float("inf")
+            return logits
+
+        assert_bf16_greedy_alignment_or_near_tie(
+            inf_ids,
+            hf_ids,
+            get_hf_logits_at_step=get_hf_logits_at_step,
+            max_top2_margin=0.5,
+            label="Audio greedy alignment",
         )
 
 

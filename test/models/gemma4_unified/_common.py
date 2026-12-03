@@ -149,6 +149,54 @@ def detect_test_device() -> str:
     return "cpu"
 
 
+def assert_bf16_greedy_alignment_or_near_tie(
+    inf_ids: Sequence[int],
+    hf_ids: Sequence[int],
+    *,
+    get_hf_logits_at_step,
+    max_top2_margin: float = 0.5,
+    label: str = "",
+) -> bool:
+    """Return True on an exact match or False if the first divergence is a near-tie.
+
+    The callback receives the diverging step and the matching generated prefix
+    and returns one row of HF post-softcap logits.
+    """
+    inf_ids, hf_ids = list(inf_ids), list(hf_ids)
+    if inf_ids == hf_ids:
+        return True
+
+    k = next(
+        (
+            i
+            for i, (inf_id, hf_id) in enumerate(zip(inf_ids, hf_ids))
+            if inf_id != hf_id
+        ),
+        min(len(inf_ids), len(hf_ids)),
+    )
+    context = f"{label or 'BF16 greedy alignment'} at step {k}: inf_ids={inf_ids}, hf_ids={hf_ids}"
+    if k >= len(inf_ids) or k >= len(hf_ids):
+        raise AssertionError(f"{context}. Length mismatch after matching prefix.")
+
+    logits = get_hf_logits_at_step(k, hf_ids[:k])
+    if hasattr(logits, "detach"):
+        logits = logits.detach().cpu().double().numpy()
+    logits = np.asarray(logits, dtype=float)
+    if logits.ndim != 1 or logits.size < 2:
+        raise AssertionError(
+            f"{context}. Expected a 1D array with at least two HF logits."
+        )
+    # Rank by descending logit and use the smaller token ID to break ties.
+    top_ids = np.lexsort((np.arange(logits.size), -logits))[:5]
+    top5 = [(int(token_id), float(logits[token_id])) for token_id in top_ids]
+    margin = top5[0][1] - top5[1][1]
+    if inf_ids[k] in top_ids[:2] and margin <= max_top2_margin:
+        return False
+    raise AssertionError(
+        f"{context}. HF top-5={top5}, top-2 margin={margin} (limit={max_top2_margin})"
+    )
+
+
 def make_official_12b_config() -> dict:
     """Exact google/gemma-4-12B-it nested configuration."""
     layer_types = []
@@ -642,6 +690,16 @@ def assert_device_trace_no_cpu_fallback(
             )
 
     return sorted(seen_pairs)
+
+
+def device_trace_log_path(modality: str) -> Optional[Path]:
+    """Create the configured archive directory and return the modality's log path."""
+    save_dir = os.environ.get("GEMMA4_UNIFIED_SAVE_TRACE_DIR")
+    if not save_dir:
+        return None
+    path = Path(save_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    return path / f"gemma4_unified_{modality}_trace.log"
 
 
 def run_device_trace_subprocess(

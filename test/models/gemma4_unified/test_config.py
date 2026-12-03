@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
+import numpy as np
 from _common import (
     Gemma4UnifiedTestCase,
+    assert_bf16_greedy_alignment_or_near_tie,
     assert_device_trace_no_cpu_fallback,
     detect_test_device,
+    device_trace_log_path,
     expected_weight_shapes,
     has_native_infinilm,
     make_official_12b_config,
@@ -21,6 +26,62 @@ from _common import (
 
 
 class TestGemma4UnifiedConfig(Gemma4UnifiedTestCase):
+    def test_bf16_greedy_alignment_exact_match_skips_logits(self):
+        get_logits = Mock()
+        self.assertIs(
+            assert_bf16_greedy_alignment_or_near_tie(
+                [7, 1], [7, 1], get_hf_logits_at_step=get_logits
+            ),
+            True,
+        )
+        get_logits.assert_not_called()
+
+    def test_bf16_greedy_alignment_accepts_top2_near_tie(self):
+        for second_logit in (8.0, 7.875):
+            with self.subTest(second_logit=second_logit):
+                get_logits = Mock(
+                    return_value=np.array([0.0, 8.0, second_logit, second_logit, -1.0])
+                )
+                self.assertIs(
+                    assert_bf16_greedy_alignment_or_near_tie(
+                        [7, 2, 9], [7, 1, 6], get_hf_logits_at_step=get_logits
+                    ),
+                    False,
+                )
+                get_logits.assert_called_once_with(1, [7])
+
+    def test_bf16_greedy_alignment_rejects_top2_margin_above_limit(self):
+        get_logits = Mock(return_value=[0.0, 8.0, 7.25, 7.0, 5.0, 1.0])
+        with self.assertRaises(AssertionError) as raised:
+            assert_bf16_greedy_alignment_or_near_tie(
+                [7, 2], [7, 1], get_hf_logits_at_step=get_logits, label="test prompt"
+            )
+        message = str(raised.exception)
+        self.assertIn("test prompt at step 1", message)
+        self.assertIn("inf_ids=[7, 2], hf_ids=[7, 1]", message)
+        self.assertIn(
+            "HF top-5=[(1, 8.0), (2, 7.25), (3, 7.0), (4, 5.0), (5, 1.0)]", message
+        )
+        self.assertIn("top-2 margin=0.75", message)
+
+    def test_bf16_greedy_alignment_rejects_token_outside_top2(self):
+        get_logits = Mock(return_value=[0.0, 8.0, 7.875, 7.875, -1.0])
+        with self.assertRaisesRegex(AssertionError, "top-2 margin=0.125"):
+            assert_bf16_greedy_alignment_or_near_tie(
+                [3], [1], get_hf_logits_at_step=get_logits
+            )
+        get_logits.assert_called_once_with(0, [])
+
+    def test_bf16_greedy_alignment_rejects_length_mismatch_after_matching_prefix(self):
+        for inf_ids, hf_ids in (([7], [7, 1]), ([7, 1, 8], [7, 1])):
+            with self.subTest(inf_ids=inf_ids, hf_ids=hf_ids):
+                get_logits = Mock()
+                with self.assertRaisesRegex(AssertionError, "Length mismatch"):
+                    assert_bf16_greedy_alignment_or_near_tie(
+                        inf_ids, hf_ids, get_hf_logits_at_step=get_logits
+                    )
+                get_logits.assert_not_called()
+
     def test_official_12b_heterogeneous_spec(self):
         cfg = make_official_12b_config()
         self.assertEqual(cfg["model_type"], "gemma4_unified")
@@ -193,7 +254,17 @@ class TestGemma4UnifiedConfig(Gemma4UnifiedTestCase):
             f"print({basic!r}, file=sys.stderr); print({detailed!r}, file=sys.stderr)"
         )
         with tempfile.TemporaryDirectory() as tmpdir:
-            log = Path(tmpdir) / "ops.log"
+            save_dir = Path(tmpdir) / "archive" / "traces"
+            with patch.dict(
+                os.environ, {"GEMMA4_UNIFIED_SAVE_TRACE_DIR": str(save_dir)}
+            ):
+                for modality in ("text", "image", "audio"):
+                    self.assertEqual(
+                        device_trace_log_path(modality),
+                        save_dir / f"gemma4_unified_{modality}_trace.log",
+                    )
+                log = device_trace_log_path("audio")
+            self.assertTrue(save_dir.is_dir())
             records = run_device_trace_subprocess(
                 script,
                 expected_device="metax",
@@ -203,9 +274,18 @@ class TestGemma4UnifiedConfig(Gemma4UnifiedTestCase):
                 save_log_path=log,
             )
             self.assertEqual(records[0]["tensors"][0]["shape"], [640, 3840])
-            self.assertIn(detailed, log.read_text(encoding="utf-8"))
+            log_text = log.read_text(encoding="utf-8")
+            self.assertIn(basic, log_text)
+            self.assertIn(detailed, log_text)
         with self.assertRaisesRegex(AssertionError, "trailing text"):
             parse_infini_ops_trace_records(detailed + " extra", detailed=True)
+
+    def test_trace_log_path_is_optional(self):
+        env_var = "GEMMA4_UNIFIED_SAVE_TRACE_DIR"
+        with patch.dict(os.environ, {env_var: ""}):
+            self.assertIsNone(device_trace_log_path("text"))
+            del os.environ[env_var]
+            self.assertIsNone(device_trace_log_path("text"))
 
     @unittest.skipUnless(has_native_infinilm(), "_infinilm native module not built")
     def test_native_registration_and_256k_config_parse(self):

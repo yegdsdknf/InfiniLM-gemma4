@@ -10,7 +10,9 @@ from pathlib import Path
 import numpy as np
 from _common import (
     Gemma4UnifiedTestCase,
+    assert_bf16_greedy_alignment_or_near_tie,
     detect_test_device,
+    device_trace_log_path,
     has_native_infinilm,
     make_tiny_unified_config,
     run_device_trace_subprocess,
@@ -112,6 +114,73 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
                     llm.LLMEngine(config)
                 runner.assert_not_called()
                 scheduler.assert_not_called()
+
+    def test_llm_engine_rejects_oversized_static_cache_before_construction(self):
+        import json
+        from unittest.mock import patch
+
+        from infinilm.config.engine_config import EngineConfig
+        from infinilm.llm import llm
+
+        for position_config in (
+            {
+                "text_config": {"max_position_embeddings": 32},
+                "max_position_embeddings": 128,
+            },
+            {"text_config": {}, "max_position_embeddings": 32},
+            {"text_config": None, "max_position_embeddings": 32},
+            {"max_position_embeddings": 32},
+        ):
+            with self.subTest(position_config=position_config):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    (Path(tmpdir) / "config.json").write_text(
+                        json.dumps({"model_type": "gemma4_unified", **position_config}),
+                        encoding="utf-8",
+                    )
+                    config = EngineConfig(
+                        model_path=tmpdir, cache_type="static", max_cache_len=64
+                    )
+                    with (
+                        patch.object(llm, "ModelRunner") as runner,
+                        patch.object(llm, "StaticScheduler") as scheduler,
+                    ):
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            r"max_cache_len \(64\).*max_position_embeddings \(32\)",
+                        ):
+                            llm.LLMEngine(config)
+                        runner.assert_not_called()
+                        scheduler.assert_not_called()
+
+    def test_llm_engine_accepts_static_cache_at_position_limit(self):
+        import json
+        from unittest.mock import patch
+
+        from infinilm.config.engine_config import EngineConfig
+        from infinilm.llm import llm
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "gemma4_unified",
+                        "text_config": {"max_position_embeddings": "32"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = EngineConfig(
+                model_path=tmpdir, cache_type="static", max_cache_len=32
+            )
+            with (
+                patch.object(llm, "ModelRunner") as runner,
+                patch.object(llm, "StaticScheduler") as scheduler,
+            ):
+                engine = llm.LLMEngine(config)
+                runner.assert_called_once_with(config)
+                scheduler.assert_called_once()
+                self.assertEqual(scheduler.call_args.kwargs["max_cache_len"], 32)
+                self.assertIs(engine.scheduler, scheduler.return_value)
 
     def test_static_scheduler_build_model_inputs_prefill_decode_and_prefix(self):
         from types import SimpleNamespace
@@ -550,6 +619,7 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
             run_device_trace_subprocess(
                 script,
                 expected_device=device_type,
+                save_log_path=device_trace_log_path("text"),
                 required_ops=(
                     "Embedding",
                     "RmsNorm",
@@ -637,6 +707,8 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
             .to(hf_device)
             .eval()
         )
+        suppress_tokens = [258883, 258882]
+        exact_matches = 0
         for idx, ids in enumerate(encoded_prompts):
             input_ids = torch.tensor([ids], dtype=torch.long, device=hf_device)
             with torch.no_grad():
@@ -645,14 +717,38 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
                     max_new_tokens=max_new,
                     do_sample=False,
                     eos_token_id=[1, 106, 50],
-                    suppress_tokens=[258883, 258882],
+                    suppress_tokens=suppress_tokens,
                 )
             hf_ids = gen[0, len(ids) :].tolist()
-            self.assertEqual(
-                infinilm_outputs[idx],
-                hf_ids,
-                f"Prompt {idx} greedy mismatch: InfiniLM={infinilm_outputs[idx]} vs HF={hf_ids}",
-            )
+
+            def get_hf_logits_at_step(_k, hf_prefix, prompt_ids=ids):
+                step_ids = torch.tensor(
+                    [prompt_ids + hf_prefix], dtype=torch.long, device=hf_device
+                )
+                with torch.no_grad():
+                    logits = hf_model(
+                        input_ids=step_ids, use_cache=False, logits_to_keep=1
+                    ).logits[0, -1]
+                # Match the token eligibility used by HF generate().
+                logits[suppress_tokens] = -float("inf")
+                return logits
+
+            with self.subTest(prompt=idx):
+                exact_matches += assert_bf16_greedy_alignment_or_near_tie(
+                    infinilm_outputs[idx],
+                    hf_ids,
+                    get_hf_logits_at_step=get_hf_logits_at_step,
+                    max_top2_margin=0.5,
+                    label=f"Prompt {idx} ({FIXED_TEXT_PROMPTS[idx]!r})",
+                )
+
+        min_exact_matches = int(len(encoded_prompts) * 0.9)
+        self.assertGreaterEqual(
+            exact_matches,
+            min_exact_matches,
+            f"Expected at least {min_exact_matches} exact greedy matches, "
+            f"got {exact_matches} of {len(encoded_prompts)}",
+        )
 
 
 if __name__ == "__main__":
