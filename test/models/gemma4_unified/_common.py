@@ -190,7 +190,10 @@ def assert_bf16_greedy_alignment_or_near_tie(
     top_ids = np.lexsort((np.arange(logits.size), -logits))[:5]
     top5 = [(int(token_id), float(logits[token_id])) for token_id in top_ids]
     margin = top5[0][1] - top5[1][1]
-    if inf_ids[k] in top_ids[:2] and margin <= max_top2_margin:
+    if {inf_ids[k], hf_ids[k]} == {
+        int(top_ids[0]),
+        int(top_ids[1]),
+    } and margin <= max_top2_margin:
         return False
     raise AssertionError(
         f"{context}. HF top-5={top5}, top-2 margin={margin} (limit={max_top2_margin})"

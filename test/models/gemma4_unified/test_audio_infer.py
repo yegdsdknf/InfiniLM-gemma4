@@ -652,27 +652,13 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
                     do_sample=False,
                     eos_token_id=[1, 106, 50],
                     suppress_tokens=suppress_tokens,
+                    output_scores=True,
+                    return_dict_in_generate=True,
                 )
-            hf_ids = gen[0, enc["input_ids"].shape[1] :].tolist()
+            hf_ids = gen.sequences[0, enc["input_ids"].shape[1] :].tolist()
 
-            def get_hf_logits_at_step(k, hf_prefix, model=hf_model):
-                inputs = dict(enc)
-                prompt_ids = enc["input_ids"]
-                inputs["input_ids"] = torch.cat(
-                    (prompt_ids, prompt_ids.new_tensor([hf_prefix])), dim=1
-                )
-                for name, value in (("attention_mask", 1), ("mm_token_type_ids", 0)):
-                    if name in enc:
-                        inputs[name] = torch.cat(
-                            (enc[name], enc[name].new_full((1, k), value)), dim=1
-                        )
-                with torch.no_grad():
-                    logits = model(**inputs, use_cache=False, logits_to_keep=1).logits[
-                        0, -1
-                    ]
-                # Match the token eligibility used by HF generate().
-                logits[suppress_tokens] = -float("inf")
-                return logits
+            def get_hf_logits_at_step(k, _hf_prefix, scores=gen.scores):
+                return scores[k][0]
 
             assert_bf16_greedy_alignment_or_near_tie(
                 inf_ids,
@@ -683,6 +669,7 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
             )
         finally:
             get_hf_logits_at_step = None
+            gen = None
             hf_model = None
             gc.collect()
             if torch.cuda.is_available():

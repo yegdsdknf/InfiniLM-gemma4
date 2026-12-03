@@ -72,6 +72,14 @@ class TestGemma4UnifiedConfig(Gemma4UnifiedTestCase):
             )
         get_logits.assert_called_once_with(0, [])
 
+    def test_bf16_greedy_alignment_rejects_hf_token_outside_top2(self):
+        get_logits = Mock(return_value=[8.0, 7.875, -10.0, 0.0, -1.0])
+        with self.assertRaisesRegex(AssertionError, "top-2 margin=0.125"):
+            assert_bf16_greedy_alignment_or_near_tie(
+                [0], [2], get_hf_logits_at_step=get_logits
+            )
+        get_logits.assert_called_once_with(0, [])
+
     def test_bf16_greedy_alignment_rejects_length_mismatch_after_matching_prefix(self):
         for inf_ids, hf_ids in (([7], [7, 1]), ([7, 1, 8], [7, 1])):
             with self.subTest(inf_ids=inf_ids, hf_ids=hf_ids):

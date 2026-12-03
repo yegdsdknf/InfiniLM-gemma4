@@ -722,22 +722,13 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
                         do_sample=False,
                         eos_token_id=[1, 106, 50],
                         suppress_tokens=suppress_tokens,
+                        output_scores=True,
+                        return_dict_in_generate=True,
                     )
-                hf_ids = gen[0, len(ids) :].tolist()
+                hf_ids = gen.sequences[0, len(ids) :].tolist()
 
-                def get_hf_logits_at_step(
-                    _k, hf_prefix, prompt_ids=ids, model=hf_model
-                ):
-                    step_ids = torch.tensor(
-                        [prompt_ids + hf_prefix], dtype=torch.long, device=hf_device
-                    )
-                    with torch.no_grad():
-                        logits = model(
-                            input_ids=step_ids, use_cache=False, logits_to_keep=1
-                        ).logits[0, -1]
-                    # Match the token eligibility used by HF generate().
-                    logits[suppress_tokens] = -float("inf")
-                    return logits
+                def get_hf_logits_at_step(k, _hf_prefix, scores=gen.scores):
+                    return scores[k][0]
 
                 with self.subTest(prompt=idx):
                     exact_matches += assert_bf16_greedy_alignment_or_near_tie(
@@ -757,6 +748,7 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
             )
         finally:
             get_hf_logits_at_step = None
+            gen = None
             hf_model = None
             gc.collect()
             if torch.cuda.is_available():
