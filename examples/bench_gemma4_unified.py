@@ -91,6 +91,33 @@ def _make_default_audio(duration_sec: float = 1.0, sr: int = 16000) -> np.ndarra
     return (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
 
 
+def _resolve_eval_manifest(manifest_path: str) -> Dict[str, Optional[str]]:
+    """Resolve the first image and audio asset from an official media_manifest.json."""
+    resolved_manifest = Path(manifest_path).resolve()
+    manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+    package_root = resolved_manifest.parent.parent
+
+    def _pick_first(section: str) -> tuple[Optional[str], Optional[str]]:
+        items = manifest.get(section) or []
+        if not items:
+            return None, None
+        first = items[0]
+        raw_path = first.get("path")
+        resolved_path = (
+            str((package_root / raw_path).resolve()) if raw_path is not None else None
+        )
+        return resolved_path, first.get("prompt")
+
+    image_path, image_prompt = _pick_first("images")
+    audio_path, audio_prompt = _pick_first("audios")
+    return {
+        "image_path": image_path,
+        "image_prompt": image_prompt,
+        "audio_path": audio_path,
+        "audio_prompt": audio_prompt,
+    }
+
+
 def _run_generation(
     engine,
     infinicore,
@@ -314,16 +341,25 @@ def main() -> None:
     parser.add_argument(
         "--mm-max-new",
         type=int,
-        default=64,
+        default=128,
         help="Image/audio scenario generated tokens",
     )
     parser.add_argument("--warmup", type=int, default=1, help="Warmup iterations")
     parser.add_argument("--runs", type=int, default=3, help="Measured iterations")
     parser.add_argument(
+        "--eval-manifest",
+        type=str,
+        default=None,
+        help="Optional path to official gemma4_eval_package assets/media_manifest.json",
+    )
+    parser.add_argument(
         "--image", type=str, default=None, help="Optional image file path"
     )
     parser.add_argument(
-        "--audio", type=str, default=None, help="Optional audio WAV file path"
+        "--audio",
+        type=str,
+        default=None,
+        help="Optional audio file path (WAV/MP3/etc.)",
     )
     parser.add_argument(
         "--ops-config",
@@ -435,11 +471,31 @@ def main() -> None:
         )
     )
 
+    manifest_media = (
+        _resolve_eval_manifest(args.eval_manifest) if args.eval_manifest else {}
+    )
+    image_path = (
+        args.image if args.image is not None else manifest_media.get("image_path")
+    )
+    image_prompt = (
+        manifest_media.get("image_prompt")
+        if args.image is None and manifest_media.get("image_prompt")
+        else "Describe the colors and shapes in this image concisely."
+    )
+    audio_path = (
+        args.audio if args.audio is not None else manifest_media.get("audio_path")
+    )
+    audio_prompt = (
+        manifest_media.get("audio_prompt")
+        if args.audio is None and manifest_media.get("audio_prompt")
+        else "Describe what you hear in this audio clip briefly."
+    )
+
     # 2) Image + Text
     t_pre1 = time.perf_counter()
     img = (
-        Image.open(args.image).convert("RGB")
-        if args.image is not None
+        Image.open(image_path).convert("RGB")
+        if image_path is not None
         else _make_default_image()
     )
     img_txt = hf_proc.apply_chat_template(
@@ -447,11 +503,8 @@ def main() -> None:
             {
                 "role": "user",
                 "content": [
+                    {"type": "text", "text": image_prompt},
                     {"type": "image"},
-                    {
-                        "type": "text",
-                        "text": "Describe the colors and shapes in this image concisely.",
-                    },
                 ],
             }
         ],
@@ -488,8 +541,8 @@ def main() -> None:
     # 3) Audio + Text
     t_pre2 = time.perf_counter()
     aud = (
-        _load_audio_waveform(args.audio, target_sr=16000)
-        if args.audio is not None
+        _load_audio_waveform(audio_path, target_sr=16000)
+        if audio_path is not None
         else _make_default_audio()
     )
     aud_txt = hf_proc.apply_chat_template(
@@ -497,11 +550,8 @@ def main() -> None:
             {
                 "role": "user",
                 "content": [
+                    {"type": "text", "text": audio_prompt},
                     {"type": "audio"},
-                    {
-                        "type": "text",
-                        "text": "Describe what you hear in this audio clip briefly.",
-                    },
                 ],
             }
         ],
@@ -554,6 +604,7 @@ def main() -> None:
             default=None,
         ),
         "ops_config": args.ops_config,
+        "eval_manifest": args.eval_manifest,
         "infini_ops_trace_calls": os.environ.get("INFINI_OPS_TRACE_CALLS", "0"),
         "bf16_softcap_mode": os.environ.get(
             "GEMMA4_UNIFIED_BF16_SOFTCAP_MODE", "standard"

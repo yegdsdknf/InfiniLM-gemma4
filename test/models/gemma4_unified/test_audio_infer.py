@@ -57,6 +57,166 @@ class TestGemma4UnifiedAudioInfer(Gemma4UnifiedTestCase):
                 with self.assertRaisesRegex(ValueError, r"Remote HTTP\(S\) media URLs"):
                     _load_audio_waveform(source)
 
+    def test_local_path_audio_url_text_first_order_and_24khz_wav(self):
+        from infinilm.multimodal.multimodal import (
+            has_multimodal_inputs,
+            resolve_multimodal_inputs,
+        )
+        from infinilm.processors.gemma4_unified_processor import (
+            _load_audio_waveform,
+            normalize_gemma4_chat_messages,
+        )
+
+        sr_24k = 24000
+        t = np.arange(sr_24k // 2, dtype=np.float32) / sr_24k
+        pcm = (0.25 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype("<i2")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "bajie.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr_24k)
+                wf.writeframes(pcm.tobytes())
+
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "请转录并总结这段音频。"},
+                        {
+                            "type": "audio_url",
+                            "audio_url": {"url": str(wav_path.resolve())},
+                        },
+                    ],
+                }
+            ]
+            self.assertTrue(has_multimodal_inputs(messages))
+            media = resolve_multimodal_inputs(messages)
+            self.assertEqual(media["audios"], [str(wav_path.resolve())])
+            self.assertEqual(media["audio_urls"], [str(wav_path.resolve())])
+            normalized = normalize_gemma4_chat_messages(messages)
+            self.assertEqual(
+                normalized[0]["content"],
+                [{"type": "text", "text": "请转录并总结这段音频。"}, {"type": "audio"}],
+            )
+
+            wav_16k = _load_audio_waveform(media["audios"][0], target_sr=16000)
+            self.assertEqual(wav_16k.dtype, np.float32)
+            self.assertEqual(wav_16k.ndim, 1)
+            self.assertAlmostEqual(len(wav_16k), 8000, delta=4)
+
+    def test_mp3_decoder_fallback_chain_and_missing_file_error(self):
+        import types
+        from unittest.mock import patch
+
+        from infinilm.processors.gemma4_unified_processor import _load_audio_waveform
+
+        # Missing local files must raise FileNotFoundError directly.
+        with self.assertRaises(FileNotFoundError):
+            _load_audio_waveform("/nonexistent/path/Trump_WEF_2018_10s.mp3")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mp3_path = Path(tmpdir) / "Trump_WEF_2018_10s.mp3"
+            mp3_path.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00dummy-mp3")
+
+            fake_sf = types.ModuleType("soundfile")
+
+            def _sf_fail(*_args, **_kwargs):
+                raise RuntimeError("Format not recognised (MP3 unsupported)")
+
+            fake_sf.read = _sf_fail
+
+            # 1) When librosa is unavailable and soundfile fails on MP3, fall through to torchaudio
+            #    with stereo [2, T] -> mono downmix and 44.1 kHz -> 16 kHz resampling.
+            class _FakeTensor:
+                def __init__(self, arr):
+                    self._arr = arr
+
+                def detach(self):
+                    return self
+
+                def cpu(self):
+                    return self
+
+                def float(self):
+                    return self
+
+                def numpy(self):
+                    return self._arr
+
+            fake_torchaudio = types.ModuleType("torchaudio")
+            stereo_44k = np.vstack(
+                [
+                    np.full((4410,), 0.5, dtype=np.float32),
+                    np.full((4410,), -0.1, dtype=np.float32),
+                ]
+            )
+            fake_torchaudio.load = lambda _src: (_FakeTensor(stereo_44k), 44100)
+
+            with patch.dict(
+                "sys.modules",
+                {
+                    "librosa": None,
+                    "soundfile": fake_sf,
+                    "torchaudio": fake_torchaudio,
+                },
+            ):
+                mono_16k = _load_audio_waveform(str(mp3_path), target_sr=16000)
+                self.assertEqual(mono_16k.dtype, np.float32)
+                self.assertEqual(mono_16k.ndim, 1)
+                self.assertAlmostEqual(len(mono_16k), 1600, delta=4)
+                # Interior samples (away from polyphase boundary transients) equal (0.5 - 0.1)/2 = 0.2.
+                np.testing.assert_allclose(mono_16k[100:-100], 0.2, atol=1e-2)
+
+            # 2) When Python audio packages fail/are absent and wave rejects MP3, fall through to ffmpeg.
+            expected_pcm = np.linspace(-0.25, 0.25, 1600, dtype="<f4")
+            fake_proc = types.SimpleNamespace(stdout=expected_pcm.tobytes())
+            with (
+                patch.dict(
+                    "sys.modules",
+                    {
+                        "librosa": None,
+                        "soundfile": fake_sf,
+                        "torchaudio": None,
+                        "av": None,
+                    },
+                ),
+                patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+                patch("subprocess.run", return_value=fake_proc) as run_mock,
+            ):
+                decoded = _load_audio_waveform(str(mp3_path), target_sr=16000)
+                np.testing.assert_array_equal(decoded, expected_pcm)
+                cmd = run_mock.call_args.args[0]
+                self.assertEqual(cmd[0], "/usr/bin/ffmpeg")
+                self.assertIn(str(mp3_path), cmd)
+                self.assertIsNone(run_mock.call_args.kwargs["input"])
+
+                # BytesIO MP3 input pipes bytes over stdin (-i pipe:0).
+                buf = io.BytesIO(mp3_path.read_bytes())
+                decoded_buf = _load_audio_waveform(buf, target_sr=16000)
+                np.testing.assert_array_equal(decoded_buf, expected_pcm)
+                self.assertIn("pipe:0", run_mock.call_args.args[0])
+                self.assertEqual(
+                    run_mock.call_args.kwargs["input"], mp3_path.read_bytes()
+                )
+
+            # 3) If every decoder (including ffmpeg) is unavailable, raise a clear RuntimeError.
+            with (
+                patch.dict(
+                    "sys.modules",
+                    {
+                        "librosa": None,
+                        "soundfile": fake_sf,
+                        "torchaudio": None,
+                        "av": None,
+                    },
+                ),
+                patch("shutil.which", return_value=None),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Failed to decode audio"):
+                    _load_audio_waveform(str(mp3_path), target_sr=16000)
+
     def test_multiturn_media_extraction_and_template_normalization(self):
         from infinilm.multimodal.multimodal import resolve_multimodal_inputs
         from infinilm.processors.gemma4_unified_processor import (

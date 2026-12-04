@@ -12,7 +12,11 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from examples.bench_gemma4_unified import _query_vram_kb, _run_generation  # noqa: E402
+from examples.bench_gemma4_unified import (  # noqa: E402
+    _query_vram_kb,
+    _resolve_eval_manifest,
+    _run_generation,
+)
 
 
 def test_single_pass_step_timing_and_background_peak():
@@ -112,3 +116,48 @@ def test_vram_query_selects_requested_device():
     with patch("subprocess.check_output", return_value="100\n") as run:
         assert _query_vram_kb("nvidia", 3) == 102400
         assert run.call_args.args[0][:3] == ["nvidia-smi", "-i", "3"]
+
+
+def test_resolve_eval_manifest_resolves_package_relative_paths(tmp_path):
+    import json
+
+    assets_dir = tmp_path / "assets"
+    (assets_dir / "images").mkdir(parents=True)
+    (assets_dir / "audio").mkdir(parents=True)
+    img_file = assets_dir / "images" / "pikachu.jpg"
+    aud_file = assets_dir / "audio" / "bajie.wav"
+    img_file.write_bytes(b"img")
+    aud_file.write_bytes(b"aud")
+
+    manifest_path = assets_dir / "media_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "images": [
+                    {
+                        "id": "image-001",
+                        "path": "assets/images/pikachu.jpg",
+                        "prompt": "请描述这张图片的主体、动作和场景。",
+                    }
+                ],
+                "audios": [
+                    {
+                        "id": "audio-001",
+                        "path": "assets/audio/bajie.wav",
+                        "prompt": "请转录并总结这段音频。",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    resolved = _resolve_eval_manifest(str(manifest_path))
+    assert resolved == {
+        "image_path": str(img_file.resolve()),
+        "image_prompt": "请描述这张图片的主体、动作和场景。",
+        "audio_path": str(aud_file.resolve()),
+        "audio_prompt": "请转录并总结这段音频。",
+    }

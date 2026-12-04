@@ -43,10 +43,243 @@ FIXED_TEXT_PROMPTS = [
     "Count backwards from 5 to 1 separated by commas.",
 ]
 
+OFFICIAL_TEXT_PROMPTS = [
+    ("text-001", "只输出一个数字：3 + 4 = ?", "7"),
+    ("text-002", "只输出一个数字：12 - 5 = ?", "7"),
+    ("text-003", "只输出一个英文单词：法国的首都是哪个城市？", "Paris"),
+    ("text-004", "只输出一个英文单词：日本的首都是哪个城市？", "Tokyo"),
+    ("text-005", "只输出一个数字：水的化学式中氢原子个数是多少？", "2"),
+    ("text-006", "只输出一个数字：一年有多少个月？", "12"),
+    ("text-007", "只输出一个数字：一个正方形有几条边？", "4"),
+    ("text-008", "只输出一个英文单词：太阳系中离太阳最近的行星是什么？", "Mercury"),
+    ("text-009", "只输出一个数字：2 的 10 次方等于多少？", "1024"),
+    ("text-010", "只输出一个数字：一小时有多少分钟？", "60"),
+    ("text-011", "只输出一个英文单词：世界上最大的海洋是什么？", "Pacific"),
+    ("text-012", "只输出一个数字：一周有多少天？", "7"),
+    ("text-013", "只输出一个英文单词：地球上最大的大陆是什么？", "Asia"),
+    ("text-014", "只输出一个数字：一天有多少小时？", "24"),
+    ("text-015", "只输出一个英文单词：世界上最高的山峰是什么？", "Everest"),
+    ("text-016", "只输出一个数字：1 英尺等于多少英寸？", "12"),
+    ("text-017", "只输出一个数字：一年有多少个季度？", "4"),
+    ("text-018", "只输出一个数字：一个立方体有多少个顶点？", "8"),
+    ("text-019", "只输出一个数字：水在标准大气压下的沸点是多少摄氏度？", "100"),
+    ("text-020", "只输出一个数字：水在标准大气压下的冰点是多少摄氏度？", "0"),
+]
+
 
 class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
     def test_fixed_prompt_set_size(self):
         self.assertGreaterEqual(len(FIXED_TEXT_PROMPTS), 20)
+        self.assertEqual(len(OFFICIAL_TEXT_PROMPTS), 20)
+
+    def test_text_only_processor_disables_duplicate_bos(self):
+        from infinilm.processors.gemma4_unified_processor import (
+            Gemma4UnifiedProcessor,
+        )
+
+        calls = []
+
+        def fake_tokenizer(prompt, **kwargs):
+            calls.append((prompt, dict(kwargs)))
+            ids = [2, 10, 11]
+            if kwargs.get("add_special_tokens", True):
+                ids = [2] + ids
+            return {
+                "input_ids": np.array([ids], dtype=np.int64),
+                "attention_mask": np.ones((1, len(ids)), dtype=np.int64),
+            }
+
+        proc = object.__new__(Gemma4UnifiedProcessor)
+        proc.tokenizer = fake_tokenizer
+        proc.processor = None
+
+        out = proc(
+            "<bos><|turn>user\n3 + 4 = ?<turn|>\n<|turn>model\n", return_tensors="np"
+        )
+        self.assertIs(calls[-1][1]["add_special_tokens"], False)
+        np.testing.assert_array_equal(out["input_ids"], np.array([[2, 10, 11]]))
+
+        out_override = proc("raw text", return_tensors="np", add_special_tokens=True)
+        self.assertIs(calls[-1][1]["add_special_tokens"], True)
+        np.testing.assert_array_equal(
+            out_override["input_ids"], np.array([[2, 2, 10, 11]])
+        )
+
+    def test_openai_server_official_eval_request_contracts(self):
+        try:
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            from infinilm.llm.request import FinishReason, TokenOutput
+            from infinilm.server.inference_server import InferenceServer
+        except ImportError as exc:
+            self.skipTest(f"InferenceServer HTTP test dependencies unavailable: {exc}")
+
+        recorded = []
+
+        class _FakeReq:
+            def __init__(self, request_id, prompt_len, generated_tokens, finish_reason):
+                self.request_id = request_id
+                self._prompt_len = prompt_len
+                self._generated_tokens = generated_tokens
+                self.finish_reason = finish_reason
+                self._finished = True
+
+            def is_finished(self):
+                return self._finished
+
+            def get_prompt_length(self):
+                return self._prompt_len
+
+            def get_num_generated_tokens(self):
+                return self._generated_tokens
+
+            def get_total_length(self):
+                return self._prompt_len + self._generated_tokens
+
+        class _FakeAsyncEngine:
+            def add_chat_request(
+                self,
+                *,
+                messages,
+                sampling_params,
+                request_id,
+                request_data,
+                add_generation_prompt,
+                chat_template_kwargs,
+            ):
+                recorded.append(
+                    {
+                        "messages": messages,
+                        "sampling_params": sampling_params,
+                        "request_data": request_data,
+                        "add_generation_prompt": add_generation_prompt,
+                        "chat_template_kwargs": chat_template_kwargs,
+                    }
+                )
+                gen_count = (
+                    sampling_params.max_tokens if sampling_params.ignore_eos else 1
+                )
+                reason = (
+                    FinishReason.LENGTH
+                    if sampling_params.ignore_eos
+                    else FinishReason.EOS_TOKEN
+                )
+                return _FakeReq(request_id, 16, gen_count, reason)
+
+            async def stream_request(self, req, **_kwargs):
+                yield TokenOutput(
+                    request_id=req.request_id,
+                    token_id=7,
+                    token_text="7",
+                    finished=True,
+                    finish_reason=req.finish_reason,
+                    generated_text="7",
+                )
+
+            def add_aborted_req(self, *_args, **_kwargs):
+                pass
+
+        server = InferenceServer(
+            model_path="/tmp/google/gemma-4-12B-it",
+            device="metax",
+            dtype="bfloat16",
+            cache_type="static",
+            max_cache_len=4096,
+        )
+        server.engine = _FakeAsyncEngine()
+        app = FastAPI()
+        server._register_routes(app)
+        client = TestClient(app)
+
+        # 1) run_text_correctness.py shape
+        resp_text = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "google/gemma-4-12B-it",
+                "messages": [{"role": "user", "content": OFFICIAL_TEXT_PROMPTS[0][1]}],
+                "max_tokens": 256,
+                "temperature": 0.0,
+            },
+        )
+        self.assertEqual(resp_text.status_code, 200)
+        self.assertEqual(resp_text.json()["choices"][0]["message"]["content"], "7")
+        self.assertEqual(recorded[-1]["sampling_params"].temperature, 0.0)
+        self.assertEqual(recorded[-1]["sampling_params"].max_tokens, 256)
+        self.assertFalse(recorded[-1]["sampling_params"].ignore_eos)
+
+        # 2) run_image_inference.py shape (text before image_url, bare absolute path)
+        resp_img = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "google/gemma-4-12B-it",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "请描述这张图片的主体、动作和场景。",
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "/data/assets/images/pikachu.jpg"},
+                            },
+                        ],
+                    }
+                ],
+                "max_tokens": 128,
+                "temperature": 0.0,
+            },
+        )
+        self.assertEqual(resp_img.status_code, 200)
+        self.assertEqual(
+            recorded[-1]["messages"][0]["content"][1]["image_url"]["url"],
+            "/data/assets/images/pikachu.jpg",
+        )
+
+        # 3) run_audio_inference.py shape (text before audio_url, bare absolute MP3 path)
+        resp_aud = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "google/gemma-4-12B-it",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "请转录并总结这段音频。"},
+                            {
+                                "type": "audio_url",
+                                "audio_url": {
+                                    "url": "/data/assets/audio/Trump_WEF_2018_10s.mp3"
+                                },
+                            },
+                        ],
+                    }
+                ],
+                "max_tokens": 128,
+                "temperature": 0.0,
+            },
+        )
+        self.assertEqual(resp_aud.status_code, 200)
+        self.assertEqual(
+            recorded[-1]["messages"][0]["content"][1]["audio_url"]["url"],
+            "/data/assets/audio/Trump_WEF_2018_10s.mp3",
+        )
+
+        # 4) run_benchmark.py shape (extra_body={"ignore_eos": True} merged at top level)
+        resp_bench = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "google/gemma-4-12B-it",
+                "messages": [{"role": "user", "content": "The quick brown fox."}],
+                "max_tokens": 128,
+                "temperature": 0.0,
+                "ignore_eos": True,
+            },
+        )
+        self.assertEqual(resp_bench.status_code, 200)
+        self.assertTrue(recorded[-1]["sampling_params"].ignore_eos)
+        self.assertEqual(resp_bench.json()["usage"]["completion_tokens"], 128)
 
     def test_effective_position_ids_with_padding(self):
         from infinilm.processors.gemma4_unified_processor import (
@@ -796,6 +1029,46 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+    @unittest.skipUnless(
+        has_native_infinilm() and os.environ.get("GEMMA4_UNIFIED_MODEL_PATH"),
+        "Set GEMMA4_UNIFIED_MODEL_PATH to run official 20-prompt text correctness via LLM.chat",
+    )
+    def test_real_12b_official_text_correctness_via_llm_chat(self):
+        import gc
+
+        from infinilm.llm import LLM, SamplingParams
+
+        model_path = os.environ["GEMMA4_UNIFIED_MODEL_PATH"]
+        device_type = detect_test_device()
+        llm = LLM(
+            model_path=model_path,
+            device=device_type,
+            dtype="bfloat16",
+            cache_type="static",
+            max_cache_len=4096,
+            static_cache_capacity=1,
+        )
+        try:
+            for prompt_id, prompt_text, expected in OFFICIAL_TEXT_PROMPTS:
+                with self.subTest(prompt_id=prompt_id):
+                    out = llm.chat(
+                        [{"role": "user", "content": prompt_text}],
+                        sampling_params=SamplingParams(
+                            max_tokens=256, temperature=0.0, top_k=1, top_p=1.0
+                        ),
+                        use_tqdm=False,
+                    )
+                    generated = out[0].outputs[0].text or ""
+                    self.assertIn(
+                        expected.lower(),
+                        generated.lower(),
+                        f"{prompt_id} expected substring {expected!r} in {generated!r}",
+                    )
+        finally:
+            llm.close()
+            del llm
+            gc.collect()
 
 
 if __name__ == "__main__":

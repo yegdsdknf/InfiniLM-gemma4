@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import shutil
+import subprocess
 from io import BytesIO
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -174,7 +177,12 @@ def _load_audio_waveform(source: Any, target_sr: int = 16000) -> np.ndarray:
     """Load an audio path / BytesIO / array into a 1D float32 waveform at target_sr.
 
     2D arrays use [num_samples, num_channels] and downmix via mean(axis=-1).
+    Supports WAV, MP3, and other ffmpeg/librosa/soundfile/torchaudio/PyAV formats.
     """
+    if target_sr <= 0:
+        raise ValueError(f"target_sr must be positive, got {target_sr}")
+    if isinstance(source, os.PathLike):
+        source = os.fspath(source)
     _reject_remote_media_url(source)
     if isinstance(source, (np.ndarray, list, tuple)):
         sr = target_sr
@@ -187,7 +195,13 @@ def _load_audio_waveform(source: Any, target_sr: int = 16000) -> np.ndarray:
             source, sr = source
         return _resample_mono(np.asarray(source, dtype=np.float32), int(sr), target_sr)
 
-    # File path or BytesIO
+    if isinstance(source, str) and not os.path.exists(source):
+        raise FileNotFoundError(f"Audio file not found: {source}")
+
+    # File path or BytesIO: try decoders in order, falling through format errors
+    # (e.g. older libsndfile without MP3 support) while preserving OS/path errors.
+    errors: List[str] = []
+
     try:
         import librosa
 
@@ -195,8 +209,10 @@ def _load_audio_waveform(source: Any, target_sr: int = 16000) -> np.ndarray:
             source.seek(0)
         wav, _ = librosa.load(source, sr=target_sr, mono=True)
         return np.asarray(wav, dtype=np.float32)
-    except ImportError:
-        pass
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        raise
+    except Exception as exc:
+        errors.append(f"librosa: {exc}")
 
     try:
         import soundfile as sf
@@ -205,27 +221,115 @@ def _load_audio_waveform(source: Any, target_sr: int = 16000) -> np.ndarray:
             source.seek(0)
         wav, sr = sf.read(source, dtype="float32", always_2d=False)
         return _resample_mono(np.asarray(wav, dtype=np.float32), int(sr), target_sr)
-    except ImportError:
-        pass
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        raise
+    except Exception as exc:
+        errors.append(f"soundfile: {exc}")
 
-    import wave
+    try:
+        import torchaudio
 
-    if isinstance(source, BytesIO):
-        source.seek(0)
-    with wave.open(source, "rb") as wf:
-        sr = wf.getframerate()
-        channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        raw = wf.readframes(wf.getnframes())
-    if sampwidth == 2:
-        wav = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif sampwidth == 4:
-        wav = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        if isinstance(source, BytesIO):
+            source.seek(0)
+        wav_t, sr = torchaudio.load(source)
+        wav = wav_t.detach().cpu().float().numpy()
+        if wav.ndim == 2:
+            wav = wav.mean(axis=0)
+        return _resample_mono(wav, int(sr), target_sr)
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        raise
+    except Exception as exc:
+        errors.append(f"torchaudio: {exc}")
+
+    try:
+        import av
+
+        if isinstance(source, BytesIO):
+            source.seek(0)
+        with av.open(source) as container:
+            resampler = av.audio.resampler.AudioResampler(
+                format="flt", layout="mono", rate=target_sr
+            )
+            chunks = []
+            for frame in container.decode(audio=0):
+                for resampled in resampler.resample(frame):
+                    chunks.append(resampled.to_ndarray().reshape(-1))
+            for resampled in resampler.resample(None):
+                chunks.append(resampled.to_ndarray().reshape(-1))
+        if not chunks:
+            return np.zeros((0,), dtype=np.float32)
+        return np.concatenate(chunks).astype(np.float32, copy=False)
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        raise
+    except Exception as exc:
+        errors.append(f"av: {exc}")
+
+    try:
+        import wave
+
+        if isinstance(source, BytesIO):
+            source.seek(0)
+        with wave.open(source, "rb") as wf:
+            sr = wf.getframerate()
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            raw = wf.readframes(wf.getnframes())
+        if sampwidth == 2:
+            wav = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sampwidth == 4:
+            wav = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+        if channels > 1:
+            wav = wav.reshape(-1, channels).mean(axis=1)
+        return _resample_mono(wav, sr, target_sr)
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        raise
+    except Exception as exc:
+        errors.append(f"wave: {exc}")
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None:
+        try:
+            cmd = [ffmpeg_bin, "-v", "error", "-nostdin"]
+            stdin_bytes = None
+            if isinstance(source, BytesIO):
+                source.seek(0)
+                cmd.extend(["-i", "pipe:0"])
+                stdin_bytes = source.getvalue()
+            else:
+                cmd.extend(["-i", str(source)])
+            cmd.extend(
+                [
+                    "-f",
+                    "f32le",
+                    "-acodec",
+                    "pcm_f32le",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(int(target_sr)),
+                    "pipe:1",
+                ]
+            )
+            proc = subprocess.run(
+                cmd,
+                input=stdin_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+                timeout=30,
+            )
+            return np.frombuffer(proc.stdout, dtype="<f4").copy()
+        except Exception as exc:
+            errors.append(f"ffmpeg: {exc}")
     else:
-        raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
-    if channels > 1:
-        wav = wav.reshape(-1, channels).mean(axis=1)
-    return _resample_mono(wav, sr, target_sr)
+        errors.append("ffmpeg: executable not found")
+
+    raise RuntimeError(
+        f"Failed to decode audio source {source!r} at {target_sr} Hz: "
+        + "; ".join(errors)
+    )
 
 
 def _resample_mono(wav: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
@@ -234,6 +338,15 @@ def _resample_mono(wav: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
     wav = np.asarray(wav, dtype=np.float32)
     if orig_sr == target_sr or wav.size == 0:
         return wav
+    try:
+        from scipy.signal import resample_poly
+
+        divisor = math.gcd(int(orig_sr), int(target_sr))
+        up = int(target_sr) // divisor
+        down = int(orig_sr) // divisor
+        return resample_poly(wav, up, down).astype(np.float32, copy=False)
+    except ImportError:
+        pass
     new_len = max(1, int(round(wav.size * target_sr / orig_sr)))
     old_idx = np.linspace(0.0, wav.size - 1, num=wav.size, dtype=np.float64)
     new_idx = np.linspace(0.0, wav.size - 1, num=new_len, dtype=np.float64)
@@ -590,6 +703,9 @@ class Gemma4UnifiedProcessor(InfinilmProcessor):
         call_kwargs.pop("chat_messages", None)
 
         if not images and not audios:
+            # Prompt was already rendered by apply_chat_template(tokenize=False)
+            # (which emits <bos>), so avoid prepending a duplicate BOS token.
+            call_kwargs.setdefault("add_special_tokens", False)
             out = self.tokenizer(prompt, return_tensors=return_tensors, **call_kwargs)
             return compact_single_request_padding(dict(out))
 

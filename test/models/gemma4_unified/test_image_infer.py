@@ -40,6 +40,55 @@ class TestGemma4UnifiedImageInfer(Gemma4UnifiedTestCase):
                         resolve_multimodal_inputs([{"role": "user", "content": [item]}])
             open_image.assert_not_called()
 
+    def test_local_path_image_url_text_first_order(self):
+        from infinilm.multimodal.multimodal import (
+            has_multimodal_inputs,
+            resolve_multimodal_inputs,
+        )
+        from infinilm.processors.gemma4_unified_processor import (
+            normalize_gemma4_chat_messages,
+        )
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            jpg_path = Path(tmpdir) / "pikachu.jpg"
+            png_path = Path(tmpdir) / "highway.png"
+            Image.new("RGB", (720, 720), (240, 200, 20)).save(jpg_path, format="JPEG")
+            Image.new("RGB", (1024, 620), (30, 80, 160)).save(png_path, format="PNG")
+
+            for img_path, expected_size, prompt_text in (
+                (jpg_path, (720, 720), "请描述这张图片的主体、动作和场景。"),
+                (
+                    png_path,
+                    (1024, 620),
+                    "请描述这张图片中的主要物体、道路方向和可见文字。",
+                ),
+            ):
+                messages = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt_text},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": str(img_path.resolve())},
+                            },
+                        ],
+                    }
+                ]
+                self.assertTrue(has_multimodal_inputs(messages))
+                media = resolve_multimodal_inputs(messages)
+                self.assertEqual(len(media["images"]), 1)
+                self.assertEqual(media["images"][0].mode, "RGB")
+                self.assertEqual(media["images"][0].size, expected_size)
+                self.assertEqual(media["image_urls"], [str(img_path.resolve())])
+
+                normalized = normalize_gemma4_chat_messages(messages)
+                self.assertEqual(
+                    normalized[0]["content"],
+                    [{"type": "text", "text": prompt_text}, {"type": "image"}],
+                )
+
     def test_patch_compaction_and_multi_image_spans(self):
         from infinilm.processors.gemma4_unified_processor import (
             assemble_multimodal_spans,
