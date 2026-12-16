@@ -111,12 +111,19 @@ def compact_valid_image_patches(
 
     compact_pixels: List[np.ndarray] = []
     compact_positions: List[np.ndarray] = []
+    max_patches = pv.shape[1]
     for img_idx in range(pv.shape[0]):
         valid = (pos[img_idx, :, 0] >= 0) & (pos[img_idx, :, 1] >= 0)
-        compact_pixels.append(np.ascontiguousarray(pv[img_idx][valid]))
-        compact_positions.append(
-            np.ascontiguousarray(pos[img_idx][valid], dtype=np.int64)
-        )
+        n_valid = int(np.count_nonzero(valid))
+        if n_valid == max_patches or (n_valid > 0 and bool(np.all(valid[:n_valid]))):
+            # Trailing (-1, -1) padding is the standard HF layout: slice zero-copy.
+            pv_slice = pv[img_idx, :n_valid]
+            pos_slice = pos[img_idx, :n_valid]
+        else:
+            pv_slice = pv[img_idx][valid]
+            pos_slice = pos[img_idx][valid]
+        compact_pixels.append(np.ascontiguousarray(pv_slice))
+        compact_positions.append(np.ascontiguousarray(pos_slice, dtype=np.int64))
     return compact_pixels, compact_positions
 
 
@@ -153,10 +160,16 @@ def compact_valid_audio_frames(
             )
 
     compact_clips: List[np.ndarray] = []
+    max_frames = feats.shape[1]
     for clip_idx in range(feats.shape[0]):
         if mask_arr is not None:
             valid = mask_arr[clip_idx].astype(bool)
-            compact_clips.append(np.ascontiguousarray(feats[clip_idx][valid]))
+            n_valid = int(np.count_nonzero(valid))
+            if n_valid == max_frames or (n_valid > 0 and bool(np.all(valid[:n_valid]))):
+                clip_slice = feats[clip_idx, :n_valid]
+            else:
+                clip_slice = feats[clip_idx][valid]
+            compact_clips.append(np.ascontiguousarray(clip_slice))
         else:
             compact_clips.append(np.ascontiguousarray(feats[clip_idx]))
     return compact_clips
@@ -173,11 +186,23 @@ def _to_numpy(value: Any) -> np.ndarray:
     return np.asarray(value)
 
 
+def _is_wav_source(source: Any) -> bool:
+    if isinstance(source, str):
+        return source.lower().endswith(".wav")
+    if isinstance(source, BytesIO):
+        pos = source.tell()
+        source.seek(0)
+        hdr = source.read(12)
+        source.seek(pos)
+        return len(hdr) == 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE"
+    return False
+
+
 def _load_audio_waveform(source: Any, target_sr: int = 16000) -> np.ndarray:
     """Load an audio path / BytesIO / array into a 1D float32 waveform at target_sr.
 
     2D arrays use [num_samples, num_channels] and downmix via mean(axis=-1).
-    Supports WAV, MP3, and other ffmpeg/librosa/soundfile/torchaudio/PyAV formats.
+    Supports WAV, MP3, and other soundfile/wave/torchaudio/librosa/PyAV/ffmpeg formats.
     """
     if target_sr <= 0:
         raise ValueError(f"target_sr must be positive, got {target_sr}")
@@ -198,73 +223,20 @@ def _load_audio_waveform(source: Any, target_sr: int = 16000) -> np.ndarray:
     if isinstance(source, str) and not os.path.exists(source):
         raise FileNotFoundError(f"Audio file not found: {source}")
 
-    # File path or BytesIO: try decoders in order, falling through format errors
-    # (e.g. older libsndfile without MP3 support) while preserving OS/path errors.
+    # File path or BytesIO: try fast decoders first (soundfile -> stdlib wave for WAV;
+    # soundfile -> torchaudio -> librosa -> av -> wave -> ffmpeg for other formats),
+    # falling through format/import errors while preserving OS/path errors.
     errors: List[str] = []
 
-    try:
-        import librosa
-
-        if isinstance(source, BytesIO):
-            source.seek(0)
-        wav, _ = librosa.load(source, sr=target_sr, mono=True)
-        return np.asarray(wav, dtype=np.float32)
-    except (FileNotFoundError, IsADirectoryError, PermissionError):
-        raise
-    except Exception as exc:
-        errors.append(f"librosa: {exc}")
-
-    try:
+    def _decode_soundfile() -> np.ndarray:
         import soundfile as sf
 
         if isinstance(source, BytesIO):
             source.seek(0)
         wav, sr = sf.read(source, dtype="float32", always_2d=False)
         return _resample_mono(np.asarray(wav, dtype=np.float32), int(sr), target_sr)
-    except (FileNotFoundError, IsADirectoryError, PermissionError):
-        raise
-    except Exception as exc:
-        errors.append(f"soundfile: {exc}")
 
-    try:
-        import torchaudio
-
-        if isinstance(source, BytesIO):
-            source.seek(0)
-        wav_t, sr = torchaudio.load(source)
-        wav = wav_t.detach().cpu().float().numpy()
-        if wav.ndim == 2:
-            wav = wav.mean(axis=0)
-        return _resample_mono(wav, int(sr), target_sr)
-    except (FileNotFoundError, IsADirectoryError, PermissionError):
-        raise
-    except Exception as exc:
-        errors.append(f"torchaudio: {exc}")
-
-    try:
-        import av
-
-        if isinstance(source, BytesIO):
-            source.seek(0)
-        with av.open(source) as container:
-            resampler = av.audio.resampler.AudioResampler(
-                format="flt", layout="mono", rate=target_sr
-            )
-            chunks = []
-            for frame in container.decode(audio=0):
-                for resampled in resampler.resample(frame):
-                    chunks.append(resampled.to_ndarray().reshape(-1))
-            for resampled in resampler.resample(None):
-                chunks.append(resampled.to_ndarray().reshape(-1))
-        if not chunks:
-            return np.zeros((0,), dtype=np.float32)
-        return np.concatenate(chunks).astype(np.float32, copy=False)
-    except (FileNotFoundError, IsADirectoryError, PermissionError):
-        raise
-    except Exception as exc:
-        errors.append(f"av: {exc}")
-
-    try:
+    def _decode_wave() -> np.ndarray:
         import wave
 
         if isinstance(source, BytesIO):
@@ -283,48 +255,106 @@ def _load_audio_waveform(source: Any, target_sr: int = 16000) -> np.ndarray:
         if channels > 1:
             wav = wav.reshape(-1, channels).mean(axis=1)
         return _resample_mono(wav, sr, target_sr)
-    except (FileNotFoundError, IsADirectoryError, PermissionError):
-        raise
-    except Exception as exc:
-        errors.append(f"wave: {exc}")
 
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if ffmpeg_bin is not None:
-        try:
-            cmd = [ffmpeg_bin, "-v", "error", "-nostdin"]
-            stdin_bytes = None
-            if isinstance(source, BytesIO):
-                source.seek(0)
-                cmd.extend(["-i", "pipe:0"])
-                stdin_bytes = source.getvalue()
-            else:
-                cmd.extend(["-i", str(source)])
-            cmd.extend(
-                [
-                    "-f",
-                    "f32le",
-                    "-acodec",
-                    "pcm_f32le",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    str(int(target_sr)),
-                    "pipe:1",
-                ]
+    def _decode_torchaudio() -> np.ndarray:
+        import torchaudio
+
+        if isinstance(source, BytesIO):
+            source.seek(0)
+        wav_t, sr = torchaudio.load(source)
+        wav = wav_t.detach().cpu().float().numpy()
+        if wav.ndim == 2:
+            wav = wav.mean(axis=0)
+        return _resample_mono(wav, int(sr), target_sr)
+
+    def _decode_librosa() -> np.ndarray:
+        import librosa
+
+        if isinstance(source, BytesIO):
+            source.seek(0)
+        wav, _ = librosa.load(source, sr=target_sr, mono=True)
+        return np.asarray(wav, dtype=np.float32)
+
+    def _decode_av() -> np.ndarray:
+        import av
+
+        if isinstance(source, BytesIO):
+            source.seek(0)
+        with av.open(source) as container:
+            resampler = av.audio.resampler.AudioResampler(
+                format="flt", layout="mono", rate=target_sr
             )
-            proc = subprocess.run(
-                cmd,
-                input=stdin_bytes,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=True,
-                timeout=30,
-            )
-            return np.frombuffer(proc.stdout, dtype="<f4").copy()
-        except Exception as exc:
-            errors.append(f"ffmpeg: {exc}")
+            chunks = []
+            for frame in container.decode(audio=0):
+                for resampled in resampler.resample(frame):
+                    chunks.append(resampled.to_ndarray().reshape(-1))
+            for resampled in resampler.resample(None):
+                chunks.append(resampled.to_ndarray().reshape(-1))
+        if not chunks:
+            return np.zeros((0,), dtype=np.float32)
+        return np.concatenate(chunks).astype(np.float32, copy=False)
+
+    def _decode_ffmpeg() -> np.ndarray:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is None:
+            raise RuntimeError("executable not found")
+        cmd = [ffmpeg_bin, "-v", "error", "-nostdin"]
+        stdin_bytes = None
+        if isinstance(source, BytesIO):
+            source.seek(0)
+            cmd.extend(["-i", "pipe:0"])
+            stdin_bytes = source.getvalue()
+        else:
+            cmd.extend(["-i", str(source)])
+        cmd.extend(
+            [
+                "-f",
+                "f32le",
+                "-acodec",
+                "pcm_f32le",
+                "-ac",
+                "1",
+                "-ar",
+                str(int(target_sr)),
+                "pipe:1",
+            ]
+        )
+        proc = subprocess.run(
+            cmd,
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+            timeout=30,
+        )
+        return np.frombuffer(proc.stdout, dtype="<f4").copy()
+
+    if _is_wav_source(source):
+        decoders = (
+            ("soundfile", _decode_soundfile),
+            ("wave", _decode_wave),
+            ("torchaudio", _decode_torchaudio),
+            ("librosa", _decode_librosa),
+            ("av", _decode_av),
+            ("ffmpeg", _decode_ffmpeg),
+        )
     else:
-        errors.append("ffmpeg: executable not found")
+        decoders = (
+            ("soundfile", _decode_soundfile),
+            ("torchaudio", _decode_torchaudio),
+            ("librosa", _decode_librosa),
+            ("av", _decode_av),
+            ("wave", _decode_wave),
+            ("ffmpeg", _decode_ffmpeg),
+        )
+
+    for name, decoder in decoders:
+        try:
+            return decoder()
+        except (FileNotFoundError, IsADirectoryError, PermissionError):
+            raise
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
 
     raise RuntimeError(
         f"Failed to decode audio source {source!r} at {target_sr} Hz: "

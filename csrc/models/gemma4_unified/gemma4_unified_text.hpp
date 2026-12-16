@@ -88,6 +88,11 @@ public:
 
     infinilm::runtime::Tensor embed_tokens_weight() const { return embed_tokens_->weight(); }
 
+    void ensure_rope_capacity(infinilm::runtime::Runtime &runtime, size_t required_length) const {
+        sliding_rope_table_->ensure_capacity(runtime, required_length);
+        full_rope_table_->ensure_capacity(runtime, required_length);
+    }
+
 private:
     size_t max_position_embeddings_;
     std::shared_ptr<infinilm::layers::Embedding> embed_tokens_;

@@ -104,6 +104,13 @@ public:
     // provide their own write-set contract before graph preparation is enabled.
     virtual bool supports_kv_only_prepare() const { return false; }
 
+    // Expected KV-cache head dimension for `layer_idx`; models with
+    // heterogeneous per-layer head dimensions (e.g. hybrid sliding/global
+    // attention) may override this to validate static graph KV layouts.
+    virtual size_t kv_cache_head_dim(size_t /*layer_idx*/) const {
+        return model_config_->get_head_dim();
+    }
+
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
     // Validation consumes worker-owned values; no implicit rank/config snapshot.
     std::unique_ptr<quantization::W4ModelPlan> validate_w4_weights(

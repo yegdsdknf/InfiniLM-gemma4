@@ -688,7 +688,7 @@ def assert_device_trace_no_cpu_fallback(
 
     # Secondary defense for non-JSON / legacy plain-text operator trace lines.
     legacy_cpu_pat = re.compile(
-        r"(device(?:_type)?\s*[:=]\s*['\"]?cpu['\"]?|\bcpu\b.*\b(?:Gemm|RmsNorm|LayerNorm|RotaryEmbedding|Gelu|Softmax|Sigmoid|Argmax|Add|Mul|Fill|Triu|Tril|Embedding|FusedAddRmsNorm)\b)",
+        r"(device(?:_type)?\s*[:=]\s*['\"]?cpu['\"]?|\bcpu\b.*\b(?:Gemm|RmsNorm|LayerNorm|RotaryEmbedding|Gelu|GeluTanhAndMul|FlashAttnWithKvcache|ReshapeAndCacheFlash|Softmax|Sigmoid|Argmax|Add|Mul|Fill|Triu|Tril|Embedding|FusedAddRmsNorm)\b)",
         re.IGNORECASE,
     )
     for raw_line in trace_text.splitlines():
@@ -700,8 +700,16 @@ def assert_device_trace_no_cpu_fallback(
                 f"Forbidden operator-level CPU fallback detected in log line: {line}"
             )
 
+    fused_equivalents = {
+        "gelu": ("gelu", "gelutanhandmul"),
+    }
     for op_name in required_ops:
-        if op_name.lower() not in ops_on_expected:
+        candidates = (
+            tuple(c.lower() for c in op_name)
+            if isinstance(op_name, (tuple, list))
+            else fused_equivalents.get(op_name.lower(), (op_name.lower(),))
+        )
+        if not any(cand in ops_on_expected for cand in candidates):
             raise AssertionError(
                 f"Expected operator '{op_name}' on device '{expected_device}' was not found in trace; "
                 f"observed ops on '{expected_device}': {sorted(ops_on_expected)}"

@@ -426,6 +426,25 @@ InferEngine::Input::to_model_input(
             total_sequence_lengths, "total_sequence_lengths");
     }
 
+    std::optional<int64_t> min_position_id;
+    std::optional<int64_t> max_position_id;
+    if (position_ids.has_value() && *position_ids
+        && (*position_ids)->device().type() == infinilm::runtime::Device::Type::kCpu
+        && (*position_ids)->dtype() == infinilm::runtime::DataType::kInt64
+        && (*position_ids)->is_contiguous()
+        && (*position_ids)->numel() > 0) {
+        const auto *pos_data = reinterpret_cast<const int64_t *>((*position_ids)->data());
+        const size_t n = (*position_ids)->numel();
+        int64_t lo = pos_data[0];
+        int64_t hi = pos_data[0];
+        for (size_t i = 1; i < n; ++i) {
+            lo = std::min(lo, pos_data[i]);
+            hi = std::max(hi, pos_data[i]);
+        }
+        min_position_id = lo;
+        max_position_id = hi;
+    }
+
     infinilm::InfinilmModel::Input input = {
         to_device(input_ids), // @todo: on device in the future
         to_device(position_ids),
@@ -438,7 +457,7 @@ InferEngine::Input::to_model_input(
         to_device(mamba_init_state_indices),
         to_device(mamba_final_state_indices),
         to_device_vec(pixel_values),
-        to_device_vec(image_bound),
+        image_bound,
         to_device_vec(tgt_sizes),
         to_device_vec(image_grid_thw),
         image_req_ids,
@@ -450,7 +469,7 @@ InferEngine::Input::to_model_input(
     input.logical_kv_upper_bound = logical_kv_upper_bound;
     input.image_position_ids = to_device_vec(image_position_ids);
     input.audio_features = to_device_vec(audio_features);
-    input.audio_bound = to_device_vec(audio_bound);
+    input.audio_bound = audio_bound;
     input.audio_req_ids = audio_req_ids;
 
     auto &attn_metadata = forward_context.attn_metadata;
@@ -465,6 +484,8 @@ InferEngine::Input::to_model_input(
         max_sequence_length};
     attn_metadata.first_past_sequence_length = first_past_sequence_length;
     attn_metadata.first_total_sequence_length = first_total_sequence_length;
+    attn_metadata.min_position_id = min_position_id;
+    attn_metadata.max_position_id = max_position_id;
     attn_metadata.logical_kv_upper_bound = logical_kv_upper_bound;
 
     forward_context.mamba_metadata = {

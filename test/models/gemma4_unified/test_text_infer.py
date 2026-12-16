@@ -592,7 +592,12 @@ class TestGemma4UnifiedTextInfer(Gemma4UnifiedTestCase):
         max_positions = 32
         cfg = make_tiny_unified_config(max_position_embeddings=max_positions)
         cases = (
-            ([[2, 3], [10, 11]], [[0, 1], [0, 1]], core.int64, "batch_size == 1"),
+            (
+                [[2, 3], [10, 11]],
+                [[0, 1], [0, 1]],
+                core.int64,
+                "batch_size == 1|ordinary cache bounds",
+            ),
             ([[2]], [[-1]], core.int64, "max_position_embeddings"),
             ([[2]], [[max_positions]], core.int64, "max_position_embeddings"),
             ([[2]], [[0]], core.int32, "position_ids must have dtype int64"),

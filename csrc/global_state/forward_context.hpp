@@ -54,6 +54,9 @@ struct AttentionMetadata {
     std::optional<size_t> first_past_sequence_length;
     /// Element 0 of total_sequence_lengths, snapshotted for static eager attention.
     std::optional<size_t> first_total_sequence_length;
+    /// Min/max of position_ids, snapshotted on host before H2D upload.
+    std::optional<int64_t> min_position_id;
+    std::optional<int64_t> max_position_id;
     /// Present only after one worker-side validation of static decode inputs.
     std::optional<StaticDecodeHostDescription> static_decode_host;
     // Compiler-only warmup probe; cleared before recording and restored with metadata.

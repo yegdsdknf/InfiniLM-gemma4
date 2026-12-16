@@ -56,7 +56,9 @@
     "public_api_only": true
   },
   "flash_attn_with_kvcache": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "fused_add_rms_norm": {
     "implementations": [
@@ -69,6 +71,11 @@
     ]
   },
   "gelu": {
+    "implementations": [
+      0
+    ]
+  },
+  "gelu_tanh_and_mul": {
     "implementations": [
       0
     ]

@@ -24,7 +24,7 @@ size_t require_static_graph_local_cache(
     size_t cache_capacity,
     const infinilm::global_state::ForwardContext &forward_context,
     infinilm::runtime::DataType expected_dtype,
-    size_t expected_head_dim,
+    const infinilm::InfinilmModel &model,
     size_t expected_page_size) {
     // Model/config eligibility is uniform across ranks. Once eligible, a
     // malformed local cache or recurrent state must fail the worker so its
@@ -36,11 +36,12 @@ size_t require_static_graph_local_cache(
         runtime, forward_context);
     (void)views;
     const auto &kv_cache_vec = forward_context.kv_cache_vec;
-    for (const auto &kv_cache : kv_cache_vec) {
+    for (size_t layer_idx = 0; layer_idx < kv_cache_vec.size(); ++layer_idx) {
+        const auto &kv_cache = kv_cache_vec[layer_idx];
         if (kv_cache->size(1) != cache_capacity
             || kv_cache->size(3) != expected_page_size
             || kv_cache->dtype() != expected_dtype
-            || kv_cache->size(4) != expected_head_dim) {
+            || kv_cache->size(4) != model.kv_cache_head_dim(layer_idx)) {
             throw std::invalid_argument("static graph requires matching local KV layouts");
         }
     }
@@ -71,7 +72,7 @@ void StaticBatchingCompiler::compile() {
     }
     const size_t cache_page_size = require_static_graph_local_cache(
         runtime_, cache_capacity, forward_context_, model_config->get_kv_cache_dtype(),
-        model_config->get_head_dim(),
+        *model_,
         static_graph_configured_page_size(*static_config, *model_config));
     const bool uses_target_hidden_states = model_config
                                         && model_config->get_or<std::string>("model_type", "") == "minicpm_eagle";
@@ -159,6 +160,10 @@ StaticBatchingCompiler::Compiled StaticBatchingCompiler::get_compiled(
     if (model_->get_cache_config() != nullptr && dynamic_cast<const cache::StaticKVCacheConfig *>(model_->get_cache_config())) {
         if (!input.input_ids || input.input_ids.value()->ndim() != 2) {
             throw std::invalid_argument("static decode graph requires input_ids[batch,1]");
+        }
+        if ((input.pixel_values && !input.pixel_values->empty())
+            || (input.audio_features && !input.audio_features->empty())) {
+            return std::make_tuple(nullptr, nullptr);
         }
         size_t batch_size = input.input_ids.value()->size(0);
         size_t seqlen = input.input_ids.value()->size(1);

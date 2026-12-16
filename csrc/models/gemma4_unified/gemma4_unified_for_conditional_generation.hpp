@@ -59,6 +59,12 @@ public:
                      backends::AttentionBackend attention_backend,
                      const engine::distributed::RankInfo &rank) override;
 
+    bool supports_kv_only_prepare() const override { return true; }
+
+    size_t kv_cache_head_dim(size_t layer_idx) const override {
+        return config_.layer_head_dim(layer_idx);
+    }
+
 private:
     infinilm::runtime::Tensor apply_softcap_and_suppress_(
         infinilm::runtime::Runtime &runtime,

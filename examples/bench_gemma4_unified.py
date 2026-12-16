@@ -43,9 +43,10 @@ def _git_sha(repo_root: Path) -> str:
 
 def _query_vram_kb(device: str, device_index: int) -> Optional[int]:
     try:
-        if device == "metax":
+        if device in ("metax", "mars"):
+            smi_bin = "ht-smi" if device == "mars" else "mx-smi"
             out = subprocess.check_output(
-                ["mx-smi", "--show-memory", "-i", str(device_index)],
+                [smi_bin, "--show-memory", "-i", str(device_index)],
                 text=True,
                 stderr=subprocess.DEVNULL,
                 timeout=2,
@@ -373,6 +374,11 @@ def main() -> None:
         default=None,
         help="Optional path to write full JSON benchmark record",
     )
+    parser.add_argument(
+        "--enable-graph",
+        action="store_true",
+        help="Enable static decode device graph capture (StaticBatchingCompiler)",
+    )
     args = parser.parse_args()
     if not args.model:
         parser.error("--model (or GEMMA4_UNIFIED_MODEL_PATH) is required")
@@ -429,6 +435,7 @@ def main() -> None:
             max_batch_size=1, max_cache_len=args.max_cache_len
         ),
         attention_backend="default",
+        enable_graph_compiling=args.enable_graph,
     )
     load_model_state_dict_by_file(engine, args.model, dtype=engine.dtype)
     load_sec = time.perf_counter() - t_load0

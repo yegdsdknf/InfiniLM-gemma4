@@ -39,8 +39,8 @@ std::vector<int64_t> read_int_metadata(infinilm::runtime::Runtime &runtime,
         if (tensor->device() == cpu) {
             std::memcpy(dst, tensor->data(), tensor->nbytes());
         } else if (tensor->device() == runtime.device()) {
+            // Runtime::memcpyD2H already synchronizes its stream before returning.
             runtime.memcpyD2H(dst, tensor->data(), tensor->nbytes());
-            runtime.syncStream();
         } else {
             throw std::invalid_argument(std::string("Gemma4UnifiedModel ") + name + " belongs to another device");
         }
@@ -388,55 +388,55 @@ infinilm::runtime::Tensor Gemma4UnifiedForConditionalGeneration::apply_softcap_a
             }
         }
 
-        auto buf_a = infinilm::runtime::Tensor::empty(runtime, work->shape(), work->dtype());
-        auto buf_b = infinilm::runtime::Tensor::empty(runtime, work->shape(), work->dtype());
+        // Reuse `work` in-place for elementwise Mul/Sigmoid/Add to avoid allocating
+        // extra [B, S, 262144] vocab-sized buffers while preserving exact numerical equivalence.
         infinilm::execution::submit<infini::ops::Mul>(
             runtime, policy, infini::ops::Mul::DefaultConfig(dev),
-            work, inv_half_cap, buf_a);
-        INFINILM_TRACE_OP(Mul, buf_a);
+            work, inv_half_cap, work);
+        INFINILM_TRACE_OP(Mul, work);
         if (!is_fp32 && !casted_to_fp32 && use_symmetric_bf16_softcap_) {
-            // z = (2 / cap) * x; out = cap * (sigmoid(z) - sigmoid(-z)).
+            // z = (2 / cap) * x (stored in work); out = cap * (sigmoid(z) - sigmoid(-z)).
+            auto buf_neg = infinilm::runtime::Tensor::empty(runtime, work->shape(), work->dtype());
             infinilm::execution::submit<infini::ops::Mul>(
                 runtime, policy, infini::ops::Mul::DefaultConfig(dev),
-                buf_a, softcap_neg_one_model_, buf_b);
-            INFINILM_TRACE_OP(Mul, buf_b);
-            // Reuse the original logits for sigmoid(z) after both branches have read x.
+                work, softcap_neg_one_model_, buf_neg);
+            INFINILM_TRACE_OP(Mul, buf_neg);
             infinilm::execution::submit<infini::ops::Sigmoid>(
                 runtime, policy, infini::ops::Sigmoid::DefaultConfig(dev),
-                buf_a, work);
+                work, work);
             INFINILM_TRACE_OP(Sigmoid, work);
             infinilm::execution::submit<infini::ops::Sigmoid>(
                 runtime, policy, infini::ops::Sigmoid::DefaultConfig(dev),
-                buf_b, buf_a);
-            INFINILM_TRACE_OP(Sigmoid, buf_a);
+                buf_neg, buf_neg);
+            INFINILM_TRACE_OP(Sigmoid, buf_neg);
             infinilm::execution::submit<infini::ops::Add>(
                 runtime, policy, infini::ops::Add::DefaultConfig(dev),
-                work, buf_a, -1.0, buf_b);
-            INFINILM_TRACE_OP(Add, buf_b);
+                work, buf_neg, -1.0, work);
+            INFINILM_TRACE_OP(Add, work);
             infinilm::execution::submit<infini::ops::Mul>(
                 runtime, policy, infini::ops::Mul::DefaultConfig(dev),
-                buf_b, softcap_cap_model_, buf_a);
-            INFINILM_TRACE_OP(Mul, buf_a);
-            out = std::move(buf_a);
+                work, softcap_cap_model_, work);
+            INFINILM_TRACE_OP(Mul, work);
+            out = std::move(work);
         } else {
             infinilm::execution::submit<infini::ops::Sigmoid>(
                 runtime, policy, infini::ops::Sigmoid::DefaultConfig(dev),
-                buf_a, buf_b);
-            INFINILM_TRACE_OP(Sigmoid, buf_b);
+                work, work);
+            INFINILM_TRACE_OP(Sigmoid, work);
             infinilm::execution::submit<infini::ops::Mul>(
                 runtime, policy, infini::ops::Mul::DefaultConfig(dev),
-                buf_b, two_cap, buf_a);
-            INFINILM_TRACE_OP(Mul, buf_a);
+                work, two_cap, work);
+            INFINILM_TRACE_OP(Mul, work);
             infinilm::execution::submit<infini::ops::Add>(
                 runtime, policy, infini::ops::Add::DefaultConfig(dev),
-                buf_a, neg_cap, buf_b);
-            INFINILM_TRACE_OP(Add, buf_b);
+                work, neg_cap, work);
+            INFINILM_TRACE_OP(Add, work);
             if (casted_to_fp32) {
                 infinilm::execution::submit<infini::ops::Cast>(
-                    runtime, policy, infini::ops::Cast::DefaultConfig(dev), buf_b, out);
+                    runtime, policy, infini::ops::Cast::DefaultConfig(dev), work, out);
                 INFINILM_TRACE_OP(Cast, out);
             } else {
-                out = std::move(buf_b);
+                out = std::move(work);
             }
         }
     }
@@ -515,6 +515,10 @@ void Gemma4UnifiedForConditionalGeneration::reset_cache(
         && requested_len > config_.max_position_embeddings) {
         throw std::invalid_argument("Gemma4UnifiedForConditionalGeneration max_cache_len must not exceed max_position_embeddings");
     }
+    const size_t effective_cache_len = (requested_len == 0 || requested_len == std::numeric_limits<infinilm::runtime::Size>::max())
+                                         ? config_.max_position_embeddings
+                                         : requested_len;
+    model_->language_model()->ensure_rope_capacity(runtime, effective_cache_len);
 
     cache_config_ = cache_config->unique_copy();
     auto &kv_cache_vec = forward_context.kv_cache_vec;

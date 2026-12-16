@@ -166,6 +166,12 @@ private:
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;
     std::shared_ptr<infinilm::layers::RMSNorm> k_norm_;
     infinilm::runtime::Tensor v_norm_ones_;
+    infinilm::runtime::Tensor kv_scale_dummy_;
+    mutable bool fused_decode_checked_{false};
+    mutable bool fused_decode_supported_{false};
+    mutable size_t fused_decode_cache_len_{0};
+    mutable infinilm::runtime::DataType fused_decode_dtype_{infinilm::runtime::DataType::kFloat32};
+    mutable bool fused_decode_has_block_table_{false};
     std::shared_ptr<Gemma4UnifiedRopeTable> rope_table_;
 };
 

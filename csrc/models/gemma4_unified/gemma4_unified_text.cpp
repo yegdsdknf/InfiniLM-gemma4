@@ -7,6 +7,12 @@
 #include <base/add.h>
 #include <base/fill.h>
 #include <base/gelu.h>
+#if defined(__has_include) && __has_include(<base/gelu_tanh_and_mul.h>)
+#include <base/gelu_tanh_and_mul.h>
+#define INFINILM_HAS_GELU_TANH_AND_MUL 1
+#else
+#define INFINILM_HAS_GELU_TANH_AND_MUL 0
+#endif
 #include <base/mul.h>
 #include <cmath>
 #include <stdexcept>
@@ -42,24 +48,43 @@ infinilm::runtime::Tensor Gemma4UnifiedMLP::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states) const {
     auto x = hidden_states;
-    auto [gate, up] = gate_up_proj_->forward_split(runtime, x);
-
     const auto dev = runtime.device().type();
-    auto gelu_out = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
+
+#if INFINILM_HAS_GELU_TANH_AND_MUL
+    if (gelu_approximate_ == "tanh"
+        && !infini::ops::GeluTanhAndMul::active_implementation_indices(dev).empty()) {
+        auto gate_up = gate_up_proj_->forward(runtime, x);
+        auto out_shape = gate_up->shape();
+        out_shape.back() /= 2;
+        auto act_out = infinilm::runtime::Tensor::empty(runtime, out_shape, gate_up->dtype());
+        infinilm::execution::submit<infini::ops::GeluTanhAndMul>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::GeluTanhAndMul::DefaultConfig(dev),
+            gate_up, act_out);
+        INFINILM_TRACE_OP(GeluTanhAndMul, act_out);
+        return down_proj_->forward(runtime, act_out);
+    }
+#endif
+
+    auto [gate, up] = gate_up_proj_->forward_split(runtime, x);
+    // During decode (seq_len == 1), gate is contiguous and disjoint from up,
+    // so both Gelu and Mul can execute in-place with zero extra buffer allocation.
+    auto gelu_out = gate->is_contiguous()
+                      ? gate
+                      : infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
     infinilm::execution::submit<infini::ops::Gelu>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Gelu::DefaultConfig(dev),
         gate, gelu_approximate_, gelu_out);
     INFINILM_TRACE_OP(Gelu, gelu_out);
 
-    auto mul_out = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Mul::DefaultConfig(dev),
-        gelu_out, up, mul_out);
-    INFINILM_TRACE_OP(Mul, mul_out);
+        gelu_out, up, gelu_out);
+    INFINILM_TRACE_OP(Mul, gelu_out);
 
-    return down_proj_->forward(runtime, mul_out);
+    return down_proj_->forward(runtime, gelu_out);
 }
 
 Gemma4UnifiedDecoderLayer::Gemma4UnifiedDecoderLayer(
@@ -206,13 +231,12 @@ infinilm::runtime::Tensor Gemma4UnifiedTextModel::embed_tokens_scaled(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &input_ids) const {
     auto embeds = embed_tokens_->forward(runtime, input_ids);
-    auto scaled = infinilm::runtime::Tensor::empty(runtime, embeds->shape(), embeds->dtype());
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Mul::DefaultConfig(runtime.device().type()),
-        embeds, embed_scale_, scaled);
-    INFINILM_TRACE_OP(Mul, scaled);
-    return scaled;
+        embeds, embed_scale_, embeds);
+    INFINILM_TRACE_OP(Mul, embeds);
+    return embeds;
 }
 
 infinilm::runtime::Tensor Gemma4UnifiedTextModel::forward_embeds(
